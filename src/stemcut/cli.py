@@ -1,0 +1,374 @@
+"""stemcut command line.
+
+stemcut song.mp3                        4 stems with htdemucs
+stemcut song.mp3 --roformer             best vocals (Mel-Band RoFormer) + htdemucs rest
+stemcut *.wav -p karaoke -f mp3         instrumentals as mp3
+stemcut song.wav -s vocals,rhythm=drums+bass --key --json
+stemcut models | doctor | download [model ...]
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+from . import __version__
+
+EXIT_OK, EXIT_FAILED, EXIT_USAGE, EXIT_INTERRUPTED = 0, 1, 2, 130
+SUBCOMMANDS = ("models", "doctor", "download")
+
+
+# --------------------------------------------------------------------------- parsers
+
+
+def build_parser() -> argparse.ArgumentParser:
+    from .audio import FORMATS
+    from .device import DEVICES
+    from .engines import DEFAULT_MODEL, DEMUCS_MODELS
+    from .plan import PRESET_HELP
+
+    presets = "\n".join(f"  {name:<11} {text}" for name, text in PRESET_HELP.items())
+    p = argparse.ArgumentParser(
+        prog="stemcut",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="Split songs (wav, mp3, flac, m4a, ...) into stems. Runs 100% locally.",
+        epilog=(
+            "presets (-p):\n" + presets + "\n\n"
+            "custom outputs (-s, comma separated):\n"
+            "  vocals,drums          stems from the model\n"
+            "  instrumental          mix minus vocals   ·   no_drums, no_bass, ... mix minus a stem\n"
+            "  rhythm=drums+bass     sum of stems, written as rhythm.<ext>\n\n"
+            "other commands:\n"
+            "  stemcut models               list models and whether they are downloaded\n"
+            "  stemcut download [MODEL...]  fetch weights ahead of time (roformer, all, ...)\n"
+            "  stemcut doctor               check PyTorch, GPU, ffmpeg and the model cache\n"
+        ),
+    )
+    p.add_argument("inputs", nargs="+", metavar="INPUT", help="audio files or folders (searched recursively)")
+    p.add_argument("-o", "--out", default="stems", metavar="DIR", help="output folder (default: ./stems)")
+    p.add_argument(
+        "-m",
+        "--model",
+        default=DEFAULT_MODEL,
+        choices=list(DEMUCS_MODELS),
+        help=f"demucs model (default: {DEFAULT_MODEL}; htdemucs_6s adds guitar + piano)",
+    )
+    p.add_argument(
+        "-r",
+        "--roformer",
+        action="store_true",
+        help="vocals with Mel-Band RoFormer: cleanest vocals/instrumental (+913 MB, one time)",
+    )
+    p.add_argument("--best", action="store_true", help="shortcut for --model htdemucs_ft --roformer")
+    sel = p.add_mutually_exclusive_group()
+    sel.add_argument(
+        "-s", "--stems", metavar="LIST", help="outputs to write, e.g. vocals,drums or instrumental"
+    )
+    sel.add_argument("-p", "--preset", choices=list(PRESET_HELP), help="ready-made output set (see below)")
+    p.add_argument("-f", "--format", default="wav", choices=FORMATS, help="output format (default: wav)")
+    p.add_argument(
+        "--bit-depth",
+        choices=("16", "24", "32f"),
+        help="wav/flac sample format (default: 32-bit float wav, 24-bit flac)",
+    )
+    p.add_argument("--bitrate", type=int, default=320, metavar="KBPS", help="mp3 bitrate (default: 320)")
+    p.add_argument(
+        "--layout",
+        choices=("folder", "flat"),
+        default="folder",
+        help="folder: OUT/song/vocals.wav (default) · flat: OUT/song - vocals.wav",
+    )
+    p.add_argument("-k", "--key", action="store_true", help="detect the musical key (+ Camelot code)")
+    p.add_argument("-d", "--device", default="auto", choices=DEVICES, help="compute device (default: auto)")
+    p.add_argument(
+        "--shifts",
+        type=int,
+        default=1,
+        metavar="N",
+        help="demucs random-shift passes averaged: higher = slightly better, N times slower (default: 1)",
+    )
+    p.add_argument(
+        "--overlap", type=float, default=0.25, metavar="F", help="demucs chunk overlap (default: 0.25)"
+    )
+    p.add_argument(
+        "--force", action="store_true", help="redo songs that were already split with the same settings"
+    )
+    out = p.add_mutually_exclusive_group()
+    out.add_argument("--json", action="store_true", help="machine-readable JSON lines on stdout")
+    out.add_argument("-q", "--quiet", action="store_true", help="only print errors")
+    p.add_argument("-v", "--verbose", action="store_true", help="show library warnings and tracebacks")
+    p.add_argument("-V", "--version", action="version", version=f"stemcut {__version__}")
+    return p
+
+
+def build_download_parser() -> argparse.ArgumentParser:
+    from .engines import DEMUCS_MODELS
+
+    p = argparse.ArgumentParser(prog="stemcut download", description="Download model weights ahead of time.")
+    p.add_argument(
+        "names",
+        nargs="*",
+        default=["htdemucs"],
+        metavar="MODEL",
+        help=f"{', '.join(DEMUCS_MODELS)}, roformer or all (default: htdemucs)",
+    )
+    return p
+
+
+# --------------------------------------------------------------------------- inputs
+
+
+def collect_inputs(raw: list[str], out_dir: Path) -> list[Path]:
+    from .audio import AUDIO_EXTENSIONS
+    from .errors import StemcutError
+
+    out_dir = out_dir.resolve()
+    found: list[Path] = []
+    for item in raw:
+        path = Path(item).expanduser()
+        if path.is_dir():
+            for f in sorted(path.rglob("*")):
+                if not f.is_file() or f.suffix.lower() not in AUDIO_EXTENSIONS or f.name.startswith("."):
+                    continue
+                # never re-split our own output when it lives under the input folder
+                if out_dir == f.resolve().parent or out_dir in f.resolve().parents:
+                    continue
+                found.append(f)
+        elif path.is_file():
+            found.append(path)
+        else:
+            raise StemcutError(f"input not found: {item}")
+    seen: set[Path] = set()
+    unique = []
+    for f in found:
+        key = f.resolve()
+        if key not in seen:
+            seen.add(key)
+            unique.append(f)
+    if not unique:
+        raise StemcutError("no audio files found in the given inputs")
+    return unique
+
+
+# --------------------------------------------------------------------------- environment
+
+
+def quiet_libraries(verbose: bool, json_mode: bool) -> None:
+    """Must run before torch / huggingface_hub are imported."""
+    os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")  # unsupported MPS ops run on CPU
+    if json_mode:
+        os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")  # keep stdout pure JSON
+    if not verbose:
+        import logging
+        import warnings
+
+        warnings.filterwarnings("ignore", category=UserWarning)
+        warnings.filterwarnings("ignore", category=FutureWarning)
+        warnings.filterwarnings("ignore", category=DeprecationWarning)
+        logging.getLogger("huggingface_hub").setLevel(logging.ERROR)
+        os.environ.setdefault("HF_HUB_VERBOSITY", "error")
+
+
+# --------------------------------------------------------------------------- commands
+
+
+def cmd_split(argv: list[str]) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.best:
+        args.model, args.roformer = "htdemucs_ft", True
+    if args.shifts < 0 or not 0.0 <= args.overlap < 1.0 or args.bitrate not in range(32, 321):
+        parser.error("--shifts must be >= 0, --overlap in [0, 1), --bitrate between 32 and 320")
+    quiet_libraries(args.verbose, args.json)
+
+    from .errors import StemcutError, friendly_message
+    from .pipeline import Options, Separator
+    from .plan import PlanError
+    from .report import HumanReporter, JsonReporter
+
+    reporter = JsonReporter() if args.json else HumanReporter(quiet=args.quiet)
+    try:
+        opts = Options(
+            out_dir=Path(args.out).expanduser(),
+            model=args.model,
+            roformer=args.roformer,
+            device=args.device,
+            shifts=args.shifts,
+            overlap=args.overlap,
+            stems=args.stems,
+            preset=args.preset,
+            fmt=args.format,
+            bit_depth=args.bit_depth,
+            bitrate=args.bitrate,
+            layout=args.layout,
+            detect_key=args.key,
+            force=args.force,
+        )
+        inputs = collect_inputs(args.inputs, opts.out_dir)
+    except (StemcutError, PlanError) as e:
+        if args.json:
+            reporter.emit(type="error", message=str(e))
+        else:
+            print(f"stemcut: error: {e}", file=sys.stderr)
+        return EXIT_USAGE
+
+    try:
+        separator = Separator(opts, reporter)
+        _, _, failed = separator.run(inputs)
+    except KeyboardInterrupt:
+        reporter.warn("interrupted")
+        return EXIT_INTERRUPTED
+    except Exception as e:  # noqa: BLE001 - setup failures (device, model download)
+        if args.verbose:
+            raise
+        if args.json:
+            reporter.emit(type="error", message=friendly_message(e))
+        else:
+            print(f"stemcut: error: {friendly_message(e)}", file=sys.stderr)
+        return EXIT_FAILED
+    return EXIT_FAILED if failed else EXIT_OK
+
+
+def cmd_models() -> int:
+    quiet_libraries(False, False)
+    from .engines import DEMUCS_MODELS, ROFORMER, demucs_engine, roformer_engine
+
+    rows = [
+        (
+            m.name,
+            "yes" if demucs_engine.is_cached(m.name) else "no",
+            m.size,
+            ", ".join(m.stems),
+            m.description,
+        )
+        for m in DEMUCS_MODELS.values()
+    ]
+    rows.append(
+        (
+            f"{ROFORMER.name} (-r)",
+            "yes" if roformer_engine.is_cached() else "no",
+            ROFORMER.size,
+            "vocals",
+            ROFORMER.description,
+        )
+    )
+    header = ("model", "cached", "size", "stems", "")
+    widths = [max(len(r[i]) for r in rows + [header]) for i in range(4)]
+    print("  ".join(h.ljust(w) for h, w in zip(header[:4], widths, strict=True)))
+    for r in rows:
+        print("  ".join(c.ljust(w) for c, w in zip(r[:4], widths, strict=True)))
+        print(f"    {r[4]}")
+    return EXIT_OK
+
+
+def cmd_download(argv: list[str]) -> int:
+    args = build_download_parser().parse_args(argv)
+    quiet_libraries(False, False)
+    from .engines import DEMUCS_MODELS, ROFORMER, demucs_engine, roformer_engine
+    from .errors import StemcutError
+
+    names = list(DEMUCS_MODELS) + ["roformer"] if "all" in args.names else args.names
+    for name in names:
+        try:
+            if name == "roformer":
+                print(f"roformer ({ROFORMER.size}) ...", file=sys.stderr)
+                path = roformer_engine.ensure_checkpoint()
+            elif name in DEMUCS_MODELS:
+                print(f"{name} ({DEMUCS_MODELS[name].size}) ...", file=sys.stderr)
+                from demucs.pretrained import get_model
+
+                get_model(name)
+                path = "Hugging Face cache" if demucs_engine.is_cached(name) else "torch hub cache"
+            else:
+                raise StemcutError(f"unknown model {name!r}")
+        except Exception as e:  # noqa: BLE001
+            print(f"stemcut: error: {name}: {e}", file=sys.stderr)
+            return EXIT_FAILED
+        print(f"  ✓ {name} -> {path}", file=sys.stderr)
+    return EXIT_OK
+
+
+def cmd_doctor() -> int:
+    quiet_libraries(False, False)
+    import platform
+
+    from .audio import ffmpeg_has_soxr, ffmpeg_path
+    from .engines import DEMUCS_MODELS, demucs_engine, roformer_engine
+
+    ok = True
+
+    def line(label: str, value: str, good: bool = True) -> None:
+        print(f"{'✓' if good else '✗'} {label:<11} {value}")
+
+    line("stemcut", __version__)
+    line("python", f"{platform.python_version()} ({platform.machine()}, {platform.system()})")
+    try:
+        import torch
+
+        line("torch", torch.__version__)
+        cuda = torch.cuda.is_available()
+        detail = torch.cuda.get_device_name(0) if cuda else "not available"
+        line("cuda", detail, True)
+        from .device import mps_available, resolve_device
+
+        line("mps", "available" if mps_available() else "not available")
+        line("device", f"auto -> {resolve_device('auto')}")
+    except ImportError as e:
+        ok = False
+        line("torch", f"missing ({e})", False)
+    try:
+        import demucs
+
+        line("demucs", demucs.__version__)
+    except ImportError:
+        ok = False
+        line("demucs", "missing: pip install demucs", False)
+    ff = ffmpeg_path()
+    if ff:
+        line("ffmpeg", f"{ff}{' (soxr resampler)' if ffmpeg_has_soxr(ff) else ''}")
+    else:
+        line(
+            "ffmpeg",
+            "not found: wav/flac/ogg/mp3 still work via libsndfile; m4a/aac/opus/video need ffmpeg",
+            True,
+        )
+    try:
+        from huggingface_hub.constants import HF_HUB_CACHE
+
+        line("cache", HF_HUB_CACHE)
+    except ImportError:
+        pass
+    cached = [n for n in DEMUCS_MODELS if demucs_engine.is_cached(n)]
+    if roformer_engine.is_cached():
+        cached.append("roformer")
+    line("models", ", ".join(cached) if cached else "none yet (first split downloads htdemucs, 81 MB)")
+    return EXIT_OK if ok else EXIT_FAILED
+
+
+def safe_console() -> None:
+    """A Windows pipe or legacy console (cp1252) cannot encode ✓ → ·; replace
+    unencodable characters instead of crashing mid-batch."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError):  # not a TextIOWrapper (e.g. captured in tests)
+            pass
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    safe_console()
+    if argv and argv[0] in SUBCOMMANDS and not Path(argv[0]).exists():
+        command, rest = argv[0], argv[1:]
+        if command == "models":
+            return cmd_models()
+        if command == "doctor":
+            return cmd_doctor()
+        return cmd_download(rest)
+    return cmd_split(argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

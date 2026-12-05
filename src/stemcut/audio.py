@@ -1,0 +1,225 @@
+"""Decoding any input to 44.1 kHz stereo float32, and writing stems.
+
+Decoding prefers ffmpeg (reads mp3, wav, flac, m4a/aac, ogg/opus, aiff and the
+audio track of video files). Without ffmpeg on PATH it falls back to
+libsndfile via `soundfile` (wav, flac, ogg, aiff and mp3) plus `julius` for
+resampling, so a plain `pip install` works for the common cases.
+"""
+
+from __future__ import annotations
+
+import functools
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import numpy as np
+
+from .errors import StemcutError
+
+SAMPLE_RATE = 44100
+
+AUDIO_EXTENSIONS = {
+    ".wav",
+    ".wave",
+    ".mp3",
+    ".flac",
+    ".m4a",
+    ".aac",
+    ".alac",
+    ".ogg",
+    ".oga",
+    ".opus",
+    ".aif",
+    ".aiff",
+    ".wma",
+    ".mp4",
+    ".mov",
+    ".mkv",
+    ".webm",
+}
+
+FORMATS = ("wav", "flac", "mp3")
+WAV_SUBTYPES = {"16": "PCM_16", "24": "PCM_24", "32f": "FLOAT"}
+FLAC_SUBTYPES = {"16": "PCM_16", "24": "PCM_24"}
+
+
+# --------------------------------------------------------------------------- decode
+
+
+def ffmpeg_path() -> str | None:
+    override = os.environ.get("STEMCUT_FFMPEG")
+    if override:
+        return override if Path(override).exists() else None
+    return shutil.which("ffmpeg")
+
+
+@functools.lru_cache(maxsize=4)
+def ffmpeg_has_soxr(path: str) -> bool:
+    """Builds without libsoxr reject `resampler=soxr` with a bare EINVAL."""
+    try:
+        out = subprocess.run([path, "-hide_banner", "-version"], capture_output=True, text=True)
+    except OSError:
+        return False
+    return "--enable-libsoxr" in out.stdout
+
+
+def decode(path: Path, sr: int = SAMPLE_RATE) -> np.ndarray:
+    """Return a (2, n) float32 array at `sr` Hz."""
+    ff = ffmpeg_path()
+    data = _decode_ffmpeg(ff, path, sr) if ff else _decode_soundfile(path, sr)
+    if data.shape[-1] == 0:
+        raise StemcutError(f"{path.name}: no audio samples")
+    if not np.isfinite(data).all():
+        data = np.nan_to_num(data, nan=0.0, posinf=1.0, neginf=-1.0)
+    return data
+
+
+def _decode_ffmpeg(ff: str, path: Path, sr: int) -> np.ndarray:
+    resampler = f"aresample={sr}" + (":resampler=soxr" if ffmpeg_has_soxr(ff) else "")
+    cmd = [
+        ff,
+        "-v",
+        "error",
+        "-nostdin",
+        "-i",
+        str(path),
+        "-map",
+        "0:a:0",
+        "-vn",
+        "-af",
+        resampler,
+        "-ac",
+        "2",
+        "-ar",
+        str(sr),
+        "-f",
+        "f32le",
+        "-acodec",
+        "pcm_f32le",
+        "pipe:1",
+    ]
+    proc = subprocess.run(cmd, capture_output=True)
+    if proc.returncode != 0:
+        tail = proc.stderr.decode(errors="replace").strip().splitlines()[-1:] or ["unknown error"]
+        raise StemcutError(f"ffmpeg could not decode {path.name}: {tail[0]}")
+    raw = np.frombuffer(proc.stdout, dtype="<f4")
+    frames = raw.size // 2
+    return raw[: frames * 2].reshape(frames, 2).T.astype(np.float32, copy=True)
+
+
+def _decode_soundfile(path: Path, sr: int) -> np.ndarray:
+    import soundfile as sf
+
+    try:
+        data, file_sr = sf.read(str(path), dtype="float32", always_2d=True)
+    except Exception as e:  # noqa: BLE001 - libsndfile raises a zoo of errors
+        raise StemcutError(
+            f"cannot read {path.name} ({e}). Install ffmpeg for m4a/aac/opus/video inputs"
+        ) from None
+    data = data.T
+    if data.shape[0] == 1:
+        data = np.repeat(data, 2, axis=0)
+    elif data.shape[0] > 2:
+        data = data[:2]  # front left/right of a multichannel file
+    if file_sr != sr:
+        data = resample(data, file_sr, sr)
+    return np.ascontiguousarray(data, dtype=np.float32)
+
+
+def resample(data: np.ndarray, from_sr: int, to_sr: int) -> np.ndarray:
+    import julius
+    import torch
+
+    return julius.resample_frac(torch.from_numpy(np.ascontiguousarray(data)), from_sr, to_sr).numpy()
+
+
+# --------------------------------------------------------------------------- write
+
+
+def default_bit_depth(fmt: str) -> str:
+    # float wav never clips (stems can legitimately peak above 0 dBFS); flac has no float
+    return "32f" if fmt == "wav" else "24"
+
+
+def is_lossless_float(fmt: str, bit_depth: str) -> bool:
+    return fmt == "wav" and bit_depth == "32f"
+
+
+def write(path: Path, data: np.ndarray, sr: int, fmt: str, bit_depth: str, bitrate: int) -> None:
+    """Write a (2, n) float array. The file appears atomically (tmp + rename), so an
+    interrupted run never leaves a half-written stem that looks finished."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.part")
+    try:
+        if fmt == "wav":
+            _write_soundfile(tmp, data, sr, "WAV", WAV_SUBTYPES[bit_depth])
+        elif fmt == "flac":
+            _write_soundfile(tmp, data, sr, "FLAC", FLAC_SUBTYPES.get(bit_depth, "PCM_24"))
+        elif fmt == "mp3":
+            _write_mp3(tmp, data, sr, bitrate)
+        else:
+            raise StemcutError(f"unknown format {fmt}")
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+
+def _write_soundfile(path: Path, data: np.ndarray, sr: int, fmt: str, subtype: str) -> None:
+    import soundfile as sf
+
+    sf.write(str(path), np.ascontiguousarray(data.T), sr, subtype=subtype, format=fmt)
+
+
+def _to_pcm16_interleaved(data: np.ndarray) -> bytes:
+    pcm = np.clip(data, -1.0, 1.0) * 32767.0
+    return np.ascontiguousarray(pcm.T).astype("<i2").tobytes()
+
+
+def _write_mp3(path: Path, data: np.ndarray, sr: int, bitrate: int) -> None:
+    try:
+        import lameenc
+    except ImportError:
+        lameenc = None
+    if lameenc is not None:
+        enc = lameenc.Encoder()
+        enc.set_bit_rate(bitrate)
+        enc.set_in_sample_rate(sr)
+        enc.set_channels(2)
+        enc.set_quality(2)  # 2 = high quality, 7 = fastest
+        path.write_bytes(enc.encode(_to_pcm16_interleaved(data)) + enc.flush())
+        return
+    ff = ffmpeg_path()
+    if not ff:
+        raise StemcutError("mp3 output needs the `lameenc` package or ffmpeg on PATH")
+    cmd = [
+        ff,
+        "-v",
+        "error",
+        "-nostdin",
+        "-y",
+        "-f",
+        "s16le",
+        "-ar",
+        str(sr),
+        "-ac",
+        "2",
+        "-i",
+        "pipe:0",
+        "-c:a",
+        "libmp3lame",
+        "-b:a",
+        f"{bitrate}k",
+        "-f",
+        "mp3",
+        str(path),
+    ]
+    proc = subprocess.run(cmd, input=_to_pcm16_interleaved(data), capture_output=True)
+    if proc.returncode != 0:
+        raise StemcutError(f"ffmpeg mp3 encode failed: {proc.stderr.decode(errors='replace')[-200:]}")
+
+
+def peak(data: np.ndarray) -> float:
+    return float(np.max(np.abs(data))) if data.size else 0.0

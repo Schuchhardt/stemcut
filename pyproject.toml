@@ -1,0 +1,63 @@
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "stemcut"
+version = "0.1.0"
+description = "Split WAV/MP3 (or any audio) into stems — vocals, drums, bass, guitar, piano — from the command line. 100% local."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
+authors = [{ name = "Sebastián Schuchhardt" }]
+keywords = ["stems", "source-separation", "demucs", "roformer", "karaoke", "acapella", "cli", "audio"]
+classifiers = [
+  "Environment :: Console",
+  "Intended Audience :: End Users/Desktop",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Topic :: Multimedia :: Sound/Audio :: Analysis",
+  "Topic :: Multimedia :: Sound/Audio :: Conversion",
+]
+dependencies = [
+  "numpy>=1.24",
+  "torch>=2.1",
+  # >=4.1: weights from the Hugging Face hub as safetensors + progress callback
+  "demucs>=4.1",
+  "huggingface-hub>=0.23",
+  "soundfile>=0.12",
+  "julius>=0.2.7",
+  "lameenc>=1.4",
+  "tqdm>=4.60",
+  "pyyaml>=6",
+  # Mel-Band RoFormer (vendored model code)
+  "einops>=0.7",
+  "beartype>=0.16",
+  "rotary-embedding-torch>=0.5",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[project.scripts]
+stemcut = "stemcut.cli:main"
+
+[project.urls]
+Reference = "https://github.com/danielravina/stemkit"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/stemcut"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["models: downloads and runs real models (set STEMCUT_TEST_MODELS=1)"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py310"
+extend-exclude = ["src/stemcut/vendor"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = ["E501"]

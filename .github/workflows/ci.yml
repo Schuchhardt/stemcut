@@ -1,0 +1,53 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.10", "3.12"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install (CPU-only PyTorch on Linux/Windows keeps the runner light)
+        shell: bash
+        run: |
+          uv venv
+          if [ "$RUNNER_OS" != "macOS" ]; then
+            uv pip install torch --index-url https://download.pytorch.org/whl/cpu
+          fi
+          uv pip install -e ".[dev]"
+      - name: Lint
+        run: uv run --no-sync ruff check . && uv run --no-sync ruff format --check .
+      - name: Unit tests (no model downloads)
+        run: uv run --no-sync pytest -q
+
+  models:
+    # downloads ~1 GB of weights and runs real separations on CPU
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - run: |
+          uv venv
+          uv pip install torch --index-url https://download.pytorch.org/whl/cpu
+          uv pip install -e ".[dev]"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface/hub
+          key: hf-models-v1
+      - name: End-to-end with real models
+        env:
+          STEMCUT_TEST_MODELS: "1"
+        run: uv run --no-sync pytest -q tests/test_models.py

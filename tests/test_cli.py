@@ -1,0 +1,75 @@
+import json
+
+import pytest
+
+from stemcut import cli
+from stemcut.errors import StemcutError
+
+
+def test_collect_inputs_walks_folders_and_skips_own_output(tmp_path):
+    music = tmp_path / "music"
+    (music / "album").mkdir(parents=True)
+    for name in ("a.mp3", "album/b.flac", "album/notes.txt", ".hidden.wav"):
+        (music / name).write_bytes(b"x")
+    out = music / "stems"
+    (out / "a").mkdir(parents=True)
+    (out / "a" / "vocals.wav").write_bytes(b"x")  # previous output: must not be re-split
+    found = cli.collect_inputs([str(music), str(music / "a.mp3")], out)
+    assert [p.relative_to(music).as_posix() for p in found] == ["a.mp3", "album/b.flac"]
+
+
+def test_collect_inputs_errors(tmp_path):
+    with pytest.raises(StemcutError, match="not found"):
+        cli.collect_inputs([str(tmp_path / "missing.mp3")], tmp_path / "out")
+    (tmp_path / "empty").mkdir()
+    with pytest.raises(StemcutError, match="no audio files"):
+        cli.collect_inputs([str(tmp_path / "empty")], tmp_path / "out")
+
+
+def test_usage_errors_exit_2(tmp_path, song, capsys):
+    assert cli.main([str(song), "-o", str(tmp_path), "-s", "voice"]) == cli.EXIT_USAGE
+    assert "unknown stem 'voice'" in capsys.readouterr().err
+    assert cli.main([str(tmp_path / "nope.wav")]) == cli.EXIT_USAGE
+    with pytest.raises(SystemExit) as e:
+        cli.main([str(song), "--overlap", "1.5"])
+    assert e.value.code == 2
+
+
+def test_json_protocol(tmp_path, song, fake_engines, capsys):
+    code = cli.main([str(song), "-o", str(tmp_path / "out"), "-p", "two-stems", "--key", "--json"])
+    assert code == cli.EXIT_OK
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    types = [e["type"] for e in events]
+    assert types[0] == "start" and types[1] == "file" and types[-2:] == ["done", "summary"]
+    assert events[0]["outputs"] == ["vocals", "instrumental"]
+    assert [e["name"] for e in events if e["type"] == "stem"] == ["vocals", "instrumental"]
+    done = events[-2]
+    assert set(done["files"]) == {"vocals", "instrumental"} and done["key"]["camelot"]
+    assert events[-1] == {
+        "type": "summary",
+        "ok": 1,
+        "skipped": 0,
+        "failed": 0,
+        "seconds": events[-1]["seconds"],
+    }
+
+
+def test_best_shortcut(tmp_path, song, fake_engines, capsys):
+    assert cli.main([str(song), "-o", str(tmp_path), "--best", "--json"]) == cli.EXIT_OK
+    start = json.loads(capsys.readouterr().out.splitlines()[0])
+    assert start["model"] == "htdemucs_ft" and start["roformer"] is True
+
+
+def test_failed_file_exit_code(tmp_path, song, fake_engines, capsys):
+    bad = tmp_path / "bad.wav"
+    bad.write_bytes(b"garbage")
+    assert cli.main([str(bad), str(song), "-o", str(tmp_path / "o"), "-q"]) == cli.EXIT_FAILED
+    err = capsys.readouterr().err
+    assert "bad.wav" in err and "1 split, 1 failed" in err
+
+
+def test_subcommand_names_do_not_shadow_files(tmp_path, monkeypatch, song, fake_engines):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "models").write_bytes(song.read_bytes())  # a song literally named "models"
+    assert cli.main(["models", "-o", "out", "-q"]) == cli.EXIT_OK
+    assert (tmp_path / "out" / "models" / "vocals.wav").exists()
