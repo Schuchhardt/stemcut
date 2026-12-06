@@ -8,6 +8,8 @@ from stemcut.errors import StemcutError
 from stemcut.pipeline import Options, Separator, song_names
 from stemcut.report import Reporter
 
+from .conftest import SR, make_mix
+
 
 class Recorder(Reporter):
     """Records every reporter call as (method, args)."""
@@ -150,11 +152,35 @@ def test_key_detection_in_result(tmp_path, song, fake_engines):
     assert result["key"]["camelot"]
 
 
+def test_bpm_in_manifest_and_result(tmp_path, fake_engines):
+    path = tmp_path / "in" / "Beat.wav"
+    path.parent.mkdir()
+    sf.write(path, make_mix(8.0).T, SR, subtype="FLOAT")  # noise hits twice a second
+    _, result, rec = run(Options(out_dir=tmp_path / "out", detect_bpm=True), path)
+    manifest = json.loads((tmp_path / "out" / "Beat" / "stemcut.json").read_text())
+    assert manifest["tempo"]["bpm"] == pytest.approx(120.0, abs=0.5)
+    assert result["tempo"] == manifest["tempo"]
+    assert manifest["settings"]["detect_bpm"] is True and manifest["settings"]["bpm_range"] is None
+
+
+def test_bpm_off_leaves_settings_and_tempo_out(tmp_path, song, fake_engines):
+    assert "detect_bpm" not in Options().fingerprint()  # manifests from before --bpm stay valid
+    _, result, _ = run(Options(out_dir=tmp_path), song)
+    assert result["tempo"] is None
+    _, redo, _ = run(Options(out_dir=tmp_path, detect_bpm=True, bpm_range=(70.0, 140.0)), song)
+    assert redo is not None  # asking for BPM is a change: not skipped
+    manifest = json.loads((tmp_path / "My Song" / "stemcut.json").read_text())
+    assert manifest["settings"]["bpm_range"] == [70.0, 140.0]
+    assert manifest["tempo"] is None  # 3 s is too short to call a tempo
+
+
 def test_options_validation():
     with pytest.raises(StemcutError):
         Options(model="nope")
     with pytest.raises(StemcutError, match="flac"):
         Options(fmt="flac", bit_depth="32f")
+    with pytest.raises(StemcutError, match="BPM range"):
+        Options(bpm_range=(190.0, 160.0))
     assert Options(fmt="flac").bit_depth == "24"
     assert Options(fmt="wav").bit_depth == "32f"
 

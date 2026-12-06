@@ -8,7 +8,7 @@ driven from scripts, n8n, a web backend or an agent:
   {"type":"info","message":"downloading htdemucs (81 MB, one time)"}
   {"type":"progress","stage":"stems","pct":42}
   {"type":"stem","name":"vocals","path":"stems/song/vocals.wav"}
-  {"type":"done","input":"song.mp3","out_dir":"stems/song","files":{...},"key":{...},"seconds":31.2}
+  {"type":"done","input":"song.mp3","out_dir":"stems/song","files":{...},"key":{...},"tempo":{"bpm":128.0,...},"seconds":31.2}
   {"type":"skipped","input":"other.mp3","out_dir":"stems/other","reason":"already split"}
   {"type":"error","input":"bad.mp3","message":"..."}
   {"type":"summary","ok":1,"skipped":1,"failed":0,"seconds":40.1}
@@ -181,6 +181,9 @@ class HumanReporter(Reporter):
         key = result.get("key")
         if key:
             line += f"  · key {key['name']} ({key['camelot']})"
+        tempo = result.get("tempo")
+        if tempo:
+            line += f"  · {tempo['bpm']:g} BPM"
         self._print(line + f"  · {fmt_seconds(result['seconds'])}")
 
     def file_skipped(self, path, out_dir):

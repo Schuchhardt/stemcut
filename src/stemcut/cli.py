@@ -3,7 +3,7 @@
 stemcut song.mp3                        4 stems with htdemucs
 stemcut song.mp3 --roformer             best vocals (Mel-Band RoFormer) + htdemucs rest
 stemcut *.wav -p karaoke -f mp3         instrumentals as mp3
-stemcut song.wav -s vocals,rhythm=drums+bass --key --json
+stemcut song.wav -s vocals,rhythm=drums+bass --key --bpm --json
 stemcut models | doctor | download [model ...]
 """
 
@@ -33,7 +33,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="stemcut",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="Split songs (wav, mp3, flac, m4a, ...) into stems. Runs 100% locally.",
+        description="Split songs (wav, mp3, flac, m4a, ...) into stems, with optional key and BPM detection. Runs 100% locally.",
         epilog=(
             "presets (-p):\n" + presets + "\n\n"
             "custom outputs (-s, comma separated):\n"
@@ -81,6 +81,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="folder: OUT/song/vocals.wav (default) · flat: OUT/song - vocals.wav",
     )
     p.add_argument("-k", "--key", action="store_true", help="detect the musical key (+ Camelot code)")
+    p.add_argument("--bpm", action="store_true", help="detect the tempo (BPM)")
+    p.add_argument(
+        "--bpm-range",
+        metavar="LO-HI",
+        help="only consider tempos in this range, e.g. 160-190 for drum & bass (implies --bpm)",
+    )
     p.add_argument("-d", "--device", default="auto", choices=DEVICES, help="compute device (default: auto)")
     p.add_argument(
         "--shifts",
@@ -181,6 +187,14 @@ def cmd_split(argv: list[str]) -> int:
         args.model, args.roformer = "htdemucs_ft", True
     if args.shifts < 0 or not 0.0 <= args.overlap < 1.0 or args.bitrate not in range(32, 321):
         parser.error("--shifts must be >= 0, --overlap in [0, 1), --bitrate between 32 and 320")
+    bpm_range = None
+    if args.bpm_range:
+        from .tempo import parse_bpm_range
+
+        try:
+            bpm_range = parse_bpm_range(args.bpm_range)
+        except ValueError as e:
+            parser.error(f"--bpm-range: {e}")
     quiet_libraries(args.verbose, args.json)
 
     from .errors import StemcutError, friendly_message
@@ -204,6 +218,8 @@ def cmd_split(argv: list[str]) -> int:
             bitrate=args.bitrate,
             layout=args.layout,
             detect_key=args.key,
+            detect_bpm=args.bpm or bpm_range is not None,
+            bpm_range=bpm_range,
             force=args.force,
         )
         inputs = collect_inputs(args.inputs, opts.out_dir)

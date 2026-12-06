@@ -22,6 +22,7 @@ from .errors import StemcutError, friendly_message
 from .key import detect_key
 from .plan import Output, build_outputs, required_stems
 from .report import Reporter
+from .tempo import check_bpm_range, detect_tempo
 
 MANIFEST = "stemcut.json"
 EXTENSIONS = {"wav": ".wav", "flac": ".flac", "mp3": ".mp3"}
@@ -42,6 +43,8 @@ class Options:
     bitrate: int = 320
     layout: str = "folder"  # folder: out/song/vocals.wav · flat: out/song - vocals.wav
     detect_key: bool = False
+    detect_bpm: bool = False
+    bpm_range: tuple[float, float] | None = None  # BPM search range, e.g. (160, 190) for drum & bass
     force: bool = False
     outputs: list[Output] = field(default_factory=list)
 
@@ -52,12 +55,17 @@ class Options:
             self.bit_depth = audio.default_bit_depth(self.fmt)
         if self.fmt == "flac" and self.bit_depth == "32f":
             raise StemcutError("flac has no float samples: use --bit-depth 16 or 24")
+        if self.bpm_range is not None:
+            try:
+                check_bpm_range(self.bpm_range)
+            except ValueError as e:
+                raise StemcutError(str(e)) from None
         if not self.outputs:
             self.outputs = build_outputs(DEMUCS_MODELS[self.model].stems, self.stems, self.preset)
 
     def fingerprint(self) -> dict:
         """Settings that change the produced audio; a rerun with the same ones is skipped."""
-        return {
+        settings = {
             "model": self.model,
             "roformer": self.roformer,
             "shifts": self.shifts,
@@ -68,6 +76,10 @@ class Options:
             "bitrate": self.bitrate if self.fmt == "mp3" else None,
             "detect_key": self.detect_key,
         }
+        if self.detect_bpm:  # only when on: songs split before BPM existed stay "done"
+            settings["detect_bpm"] = True
+            settings["bpm_range"] = list(self.bpm_range) if self.bpm_range else None
+        return settings
 
 
 def output_paths(opts: Options, song: str) -> tuple[Path, dict[str, Path], Path]:
@@ -213,6 +225,12 @@ class Separator:
             found = detect_key(source, audio.SAMPLE_RATE)
             key = found.to_dict() if found else None
 
+        tempo = None
+        if opts.detect_bpm:
+            # from the mix: separated drums scored no better on GTZAN (scripts/bpm_benchmark.py --drums)
+            beat = detect_tempo(mix, audio.SAMPLE_RATE, opts.bpm_range)
+            tempo = beat.to_dict() if beat else None
+
         seconds = round(time.monotonic() - started, 1)
         duration = round(mix.shape[-1] / audio.SAMPLE_RATE, 2)
         manifest.parent.mkdir(parents=True, exist_ok=True)
@@ -228,6 +246,7 @@ class Separator:
                     "seconds": seconds,
                     "gain_db": round(gain_db, 2),
                     "key": key,
+                    "tempo": tempo,
                     "files": {name: p.name for name, p in files.items()},
                     "settings": opts.fingerprint(),
                 },
@@ -242,6 +261,7 @@ class Separator:
             "files": {name: str(p) for name, p in files.items()},
             "duration": duration,
             "key": key,
+            "tempo": tempo,
             "seconds": seconds,
         }
 

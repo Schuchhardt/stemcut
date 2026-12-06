@@ -4,6 +4,7 @@ import pytest
 
 from stemcut import cli
 from stemcut.errors import StemcutError
+from stemcut.tempo import Tempo
 
 
 def test_collect_inputs_walks_folders_and_skips_own_output(tmp_path):
@@ -33,6 +34,10 @@ def test_usage_errors_exit_2(tmp_path, song, capsys):
     with pytest.raises(SystemExit) as e:
         cli.main([str(song), "--overlap", "1.5"])
     assert e.value.code == 2
+    with pytest.raises(SystemExit) as e:
+        cli.main([str(song), "--bpm-range", "190-160"])
+    assert e.value.code == 2
+    assert "--bpm-range" in capsys.readouterr().err
 
 
 def test_json_protocol(tmp_path, song, fake_engines, capsys):
@@ -52,6 +57,22 @@ def test_json_protocol(tmp_path, song, fake_engines, capsys):
         "failed": 0,
         "seconds": events[-1]["seconds"],
     }
+
+
+def test_bpm_range_implies_bpm(tmp_path, song, fake_engines, monkeypatch, capsys):
+    from stemcut import pipeline
+
+    seen = {}
+
+    def fake_tempo(audio, sr, bpm_range=None):
+        seen["range"] = bpm_range
+        return Tempo(174.02, 0.71)
+
+    monkeypatch.setattr(pipeline, "detect_tempo", fake_tempo)
+    assert cli.main([str(song), "-o", str(tmp_path), "--bpm-range", "160-190", "--json"]) == cli.EXIT_OK
+    done = [json.loads(line) for line in capsys.readouterr().out.splitlines()][-2]
+    assert seen["range"] == (160.0, 190.0)
+    assert done["tempo"] == {"bpm": 174.0, "confidence": 0.71}
 
 
 def test_best_shortcut(tmp_path, song, fake_engines, capsys):
