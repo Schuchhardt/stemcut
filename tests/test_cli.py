@@ -50,9 +50,11 @@ def test_json_protocol(tmp_path, song, fake_engines, capsys):
     assert [e["name"] for e in events if e["type"] == "stem"] == ["vocals", "instrumental"]
     done = events[-2]
     assert set(done["files"]) == {"vocals", "instrumental"} and done["key"]["camelot"]
+    assert done["split"] is True
     assert events[-1] == {
         "type": "summary",
         "ok": 1,
+        "analyzed": 0,
         "skipped": 0,
         "failed": 0,
         "seconds": events[-1]["seconds"],
@@ -94,3 +96,18 @@ def test_subcommand_names_do_not_shadow_files(tmp_path, monkeypatch, song, fake_
     (tmp_path / "models").write_bytes(song.read_bytes())  # a song literally named "models"
     assert cli.main(["models", "-o", "out", "-q"]) == cli.EXIT_OK
     assert (tmp_path / "out" / "models" / "vocals.wav").exists()
+
+
+def test_human_summary_names_analysis_only_songs():
+    import io
+
+    from stemcut.report import HumanReporter
+
+    for args, expected in (
+        ((1, 0, 0, 1.0, 1), "1 analyzed (stems kept)"),
+        ((3, 1, 0, 1.0, 1), "2 split, 1 analyzed (stems kept), 1 skipped"),
+        ((0, 2, 0, 1.0, 0), "0 split, 2 skipped"),
+    ):
+        out = io.StringIO()
+        HumanReporter(out).summary(*args)
+        assert out.getvalue().strip().endswith(": " + expected)

@@ -16,8 +16,9 @@ and BPM. Everything runs on your machine: no accounts, no API keys, no uploads.
 
 - **State-of-the-art quality.** RoFormer vocals score ~3 dB SDR above Demucs
   ([numbers](#models-and-quality)), and instrumentals null perfectly against the original.
-- **Made for batches.** Models load once per run, songs already split are skipped on rerun, and
-  a broken file is reported without stopping the batch.
+- **Made for batches.** Models load once per run, songs already split are skipped on rerun (or
+  only analyzed, if you add `--key` or `--bpm` later), and a broken file is reported without
+  stopping the batch.
 - **For DJs and producers.** Presets for karaoke, acapellas, two-stem DJ sets and drumless
   practice tracks; custom mixes like `rhythm=drums+bass`; key with Camelot code; BPM precise to
   a tenth on electronic music.
@@ -77,8 +78,13 @@ stemcut ~/Music/dnb/ --bpm-range 160-190     # BPM searched within the genre's r
 ```
 
 Running the same command again **skips** songs already split with the same settings (handy when
-a batch gets interrupted); `--force` redoes them. A broken file does not stop the batch: it is
-reported and the run goes on (exit code 1 at the end).
+a batch gets interrupted); `--force` redoes them. Adding `--key`, `--bpm` or another `--bpm-range`
+to a folder you already split **does not separate it again**: the stems are kept and only the
+analysis runs, about a second per song, and it is added to `stemcut.json`. Analyses add up
+(`--key` today, `--bpm` tomorrow: the manifest keeps both). Changing anything that shapes the
+audio (model, `--roformer`, outputs, format, `--shifts`, ...) or a missing stem file redoes the
+song. A broken file does not stop the batch: it is reported and the run goes on (exit code 1 at
+the end).
 
 ### Presets (`-p`)
 
@@ -128,9 +134,11 @@ Both land in `stemcut.json` and in the `done` event of `--json`:
 "tempo": {"bpm": 128.0, "confidence": 0.67}
 ```
 
-**Key**: Krumhansl-Kessler profiles over a chroma of the mix (without the drums when they were
-separated), plus the Camelot code for harmonic mixing. Modulating or atonal music still gets
-*a* key: treat it as a hint.
+**Key**: Krumhansl-Kessler profiles over a chroma of the mix, plus the Camelot code for harmonic
+mixing. Modulating or atonal music still gets *a* key: treat it as a hint. Removing the
+separated drums made no real difference (on 86 annotated GTZAN clips: 20.9% vs 19.8% exact, one
+clip), so the key is read from the mix, like the BPM, and both come out the same whether they are
+computed with a split or added later.
 
 **BPM**: pure numpy, no extra dependency, about a second per song. Spectral flux over mel bands
 → autocorrelation in 8 s windows → a metrical comb that scores each candidate tempo at 1, 2 and
@@ -205,14 +213,18 @@ stemcut song.mp3 -p two-stems --key --bpm --json
 {"type": "progress", "stage": "stems", "pct": 42}
 {"type": "stem", "name": "vocals", "path": "stems/song/vocals.wav"}
 {"type": "stem", "name": "instrumental", "path": "stems/song/instrumental.wav"}
-{"type": "done", "input": "song.mp3", "out_dir": "stems/song", "files": {...}, "key": {"name": "A minor", "camelot": "8A", ...}, "tempo": {"bpm": 128.0, "confidence": 0.67}, "seconds": 18.0}
-{"type": "summary", "ok": 1, "skipped": 0, "failed": 0, "seconds": 18.4}
+{"type": "done", "input": "song.mp3", "out_dir": "stems/song", "files": {...}, "key": {"name": "A minor", "camelot": "8A", ...}, "tempo": {"bpm": 128.0, "confidence": 0.67}, "seconds": 18.0, "split": true}
+{"type": "summary", "ok": 1, "analyzed": 0, "skipped": 0, "failed": 0, "seconds": 18.4}
 ```
+
+A `done` event with `"split": false` means the stems were already there and only the key/BPM was
+added (no `stem` events precede it); `analyzed` in the summary counts those songs among `ok`.
+A song with nothing to do gets a `skipped` event.
 
 Exit codes: `0` all good · `1` a file failed · `2` usage error · `130` interrupted.
 
 Every song also gets a `stemcut.json` with its duration, key, BPM, files, device, timing and the
-exact settings used.
+exact settings used (`analyzed` holds the time of the last analysis-only run, if any).
 
 ## How it works
 

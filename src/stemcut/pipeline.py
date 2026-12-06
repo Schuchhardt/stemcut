@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -26,6 +27,7 @@ from .tempo import check_bpm_range, detect_tempo
 
 MANIFEST = "stemcut.json"
 EXTENSIONS = {"wav": ".wav", "flac": ".flac", "mp3": ".mp3"}
+ANALYSIS_SETTINGS = ("detect_key", "detect_bpm", "bpm_range")
 
 
 @dataclass
@@ -63,9 +65,9 @@ class Options:
         if not self.outputs:
             self.outputs = build_outputs(DEMUCS_MODELS[self.model].stems, self.stems, self.preset)
 
-    def fingerprint(self) -> dict:
-        """Settings that change the produced audio; a rerun with the same ones is skipped."""
-        settings = {
+    def audio_settings(self) -> dict:
+        """What shapes the stems: a rerun with the same ones reuses them."""
+        return {
             "model": self.model,
             "roformer": self.roformer,
             "shifts": self.shifts,
@@ -74,12 +76,21 @@ class Options:
             "format": self.fmt,
             "bit_depth": self.bit_depth if self.fmt != "mp3" else None,
             "bitrate": self.bitrate if self.fmt == "mp3" else None,
-            "detect_key": self.detect_key,
         }
-        if self.detect_bpm:  # only when on: songs split before BPM existed stay "done"
-            settings["detect_bpm"] = True
-            settings["bpm_range"] = list(self.bpm_range) if self.bpm_range else None
-        return settings
+
+    def analysis_settings(self) -> dict:
+        return {
+            "detect_key": self.detect_key,
+            "detect_bpm": self.detect_bpm,
+            "bpm_range": list(self.bpm_range) if self.detect_bpm and self.bpm_range else None,
+        }
+
+    def fingerprint(self) -> dict:
+        """Everything a run was asked for, as recorded in the manifest."""
+        return self.audio_settings() | self.analysis_settings()
+
+    def analyses(self) -> frozenset[str]:
+        return frozenset(name for name, on in (("key", self.detect_key), ("bpm", self.detect_bpm)) if on)
 
 
 def output_paths(opts: Options, song: str) -> tuple[Path, dict[str, Path], Path]:
@@ -92,14 +103,65 @@ def output_paths(opts: Options, song: str) -> tuple[Path, dict[str, Path], Path]
     return base, {o.name: base / f"{o.name}{ext}" for o in opts.outputs}, base / MANIFEST
 
 
-def already_done(opts: Options, files: dict[str, Path], manifest: Path) -> bool:
+@dataclass(frozen=True)
+class Plan:
+    """What a song needs this run."""
+
+    action: str  # "split" | "analyze" (stems kept, only key/BPM to add) | "skip"
+    todo: frozenset[str] = frozenset()  # analyses to run: "key", "bpm"
+    previous: dict | None = None  # the manifest whose stems are kept
+
+
+def plan_song(opts: Options, files: dict[str, Path], manifest: Path) -> Plan:
+    split = Plan("split", opts.analyses())
     if opts.force or not manifest.exists():
-        return False
+        return split
     try:
-        data = json.loads(manifest.read_text())
+        data = json.loads(manifest.read_text(encoding="utf-8"))
     except (OSError, ValueError):
+        return split
+    settings = data.get("settings") if isinstance(data, dict) else None
+    if not isinstance(settings, dict) or not all(p.exists() for p in files.values()):
+        return split
+    if {k: v for k, v in settings.items() if k not in ANALYSIS_SETTINGS} != opts.audio_settings():
+        return split
+    todo = frozenset(name for name in opts.analyses() if not _analysis_done(name, settings, opts))
+    return Plan("analyze", todo, data) if todo else Plan("skip", previous=data)
+
+
+def _analysis_done(name: str, settings: dict, opts: Options) -> bool:
+    if name == "key":
+        return bool(settings.get("detect_key"))
+    if not settings.get("detect_bpm"):
         return False
-    return data.get("settings") == opts.fingerprint() and all(p.exists() for p in files.values())
+    # a plain --bpm takes the earlier reading, whatever range it used; an explicit
+    # --bpm-range is an instruction, and a different one is read again
+    return opts.bpm_range is None or settings.get("bpm_range") == list(opts.bpm_range)
+
+
+def analyze(mix: np.ndarray, todo: frozenset[str], bpm_range: tuple[float, float] | None) -> dict:
+    """Key and/or tempo of the mix. Both read the mix alone, so a split run and a later
+    analysis-only run agree (separated drums scored no better on GTZAN for either)."""
+    found: dict = {}
+    if "key" in todo:
+        key = detect_key(mix, audio.SAMPLE_RATE)
+        found["key"] = key.to_dict() if key else None
+    if "bpm" in todo:
+        tempo = detect_tempo(mix, audio.SAMPLE_RATE, bpm_range)
+        found["tempo"] = tempo.to_dict() if tempo else None
+    return found
+
+
+def write_manifest(path: Path, data: dict) -> None:
+    """Atomic, like the stems: a crash leaves the previous manifest or none, never half."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.part")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
 def render(o: Output, mix: np.ndarray, raw: dict[str, np.ndarray]) -> np.ndarray:
@@ -183,12 +245,16 @@ class Separator:
     # ------------------------------------------------------------------ files
 
     def process(self, path: Path, song: str) -> dict | None:
-        """Split one file. Returns the result dict, or None when skipped."""
+        """Split one file (or only analyze it, when its stems are already there).
+        Returns the result dict, or None when skipped."""
         opts = self.opts
         out_dir, files, manifest = output_paths(opts, song)
-        if already_done(opts, files, manifest):
+        plan = plan_song(opts, files, manifest)
+        if plan.action == "skip":
             self.rep.file_skipped(path, out_dir)
             return None
+        if plan.action == "analyze":
+            return self.reanalyze(path, out_dir, files, manifest, plan)
 
         started = time.monotonic()
         mix = audio.decode(path)
@@ -218,51 +284,65 @@ class Separator:
             )
             self.rep.stem(o.name, files[o.name])
 
-        key = None
-        if opts.detect_key:
-            # drums smear the chroma; leave them out when we have them anyway
-            source = mix - raw["drums"] if "drums" in raw else mix
-            found = detect_key(source, audio.SAMPLE_RATE)
-            key = found.to_dict() if found else None
-
-        tempo = None
-        if opts.detect_bpm:
-            # from the mix: separated drums scored no better on GTZAN (scripts/bpm_benchmark.py --drums)
-            beat = detect_tempo(mix, audio.SAMPLE_RATE, opts.bpm_range)
-            tempo = beat.to_dict() if beat else None
-
+        found = analyze(mix, plan.todo, opts.bpm_range)
         seconds = round(time.monotonic() - started, 1)
         duration = round(mix.shape[-1] / audio.SAMPLE_RATE, 2)
-        manifest.parent.mkdir(parents=True, exist_ok=True)
-        manifest.write_text(
-            json.dumps(
-                {
-                    "stemcut": __version__,
-                    "input": str(path),
-                    "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                    "duration": duration,
-                    "sample_rate": audio.SAMPLE_RATE,
-                    "device": self.device,
-                    "seconds": seconds,
-                    "gain_db": round(gain_db, 2),
-                    "key": key,
-                    "tempo": tempo,
-                    "files": {name: p.name for name, p in files.items()},
-                    "settings": opts.fingerprint(),
-                },
-                indent=2,
-                ensure_ascii=False,
-            )
-            + "\n"
+        write_manifest(
+            manifest,
+            {
+                "stemcut": __version__,
+                "input": str(path),
+                "created": _now(),
+                "duration": duration,
+                "sample_rate": audio.SAMPLE_RATE,
+                "device": self.device,
+                "seconds": seconds,
+                "gain_db": round(gain_db, 2),
+                "key": found.get("key"),
+                "tempo": found.get("tempo"),
+                "files": {name: p.name for name, p in files.items()},
+                "settings": opts.fingerprint(),
+            },
         )
         return {
             "input": str(path),
             "out_dir": str(out_dir),
             "files": {name: str(p) for name, p in files.items()},
             "duration": duration,
-            "key": key,
-            "tempo": tempo,
+            "key": found.get("key"),
+            "tempo": found.get("tempo"),
             "seconds": seconds,
+            "split": True,
+        }
+
+    def reanalyze(
+        self, path: Path, out_dir: Path, files: dict[str, Path], manifest: Path, plan: Plan
+    ) -> dict:
+        """Stems already there with the same settings: add the missing key/BPM to the
+        manifest, keep everything else (and every earlier analysis) as it was."""
+        started = time.monotonic()
+        mix = audio.decode(path)
+        found = analyze(mix, plan.todo, self.opts.bpm_range)
+        data = dict(plan.previous or {})
+        settings = dict(data.get("settings") or {})
+        new = self.opts.analysis_settings()
+        if "key" in plan.todo:
+            settings["detect_key"] = True
+        if "bpm" in plan.todo:
+            settings["detect_bpm"], settings["bpm_range"] = True, new["bpm_range"]
+        data.update(found)
+        data.update(stemcut=__version__, analyzed=_now(), settings=settings)
+        data.setdefault("duration", round(mix.shape[-1] / audio.SAMPLE_RATE, 2))
+        write_manifest(manifest, data)
+        return {
+            "input": str(path),
+            "out_dir": str(out_dir),
+            "files": {name: str(p) for name, p in files.items()},
+            "duration": data["duration"],
+            "key": data.get("key"),
+            "tempo": data.get("tempo"),
+            "seconds": round(time.monotonic() - started, 1),
+            "split": False,
         }
 
     def run(self, inputs: list[Path]) -> tuple[int, int, int]:
@@ -278,7 +358,7 @@ class Separator:
                 "out": str(opts.out_dir),
             }
         )
-        ok = skipped = failed = 0
+        ok = analyzed = skipped = failed = 0
         started = time.monotonic()
         for index, (path, song) in enumerate(song_names(inputs), 1):
             self.rep.file_start(index, len(inputs), path)
@@ -294,8 +374,9 @@ class Separator:
                 skipped += 1
             else:
                 ok += 1
+                analyzed += not result["split"]
                 self.rep.file_done(result)
-        self.rep.summary(ok, skipped, failed, time.monotonic() - started)
+        self.rep.summary(ok, skipped, failed, time.monotonic() - started, analyzed)
         return ok, skipped, failed
 
 

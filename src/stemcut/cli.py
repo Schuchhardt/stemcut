@@ -80,8 +80,15 @@ def build_parser() -> argparse.ArgumentParser:
         default="folder",
         help="folder: OUT/song/vocals.wav (default) · flat: OUT/song - vocals.wav",
     )
-    p.add_argument("-k", "--key", action="store_true", help="detect the musical key (+ Camelot code)")
-    p.add_argument("--bpm", action="store_true", help="detect the tempo (BPM)")
+    p.add_argument(
+        "-k",
+        "--key",
+        action="store_true",
+        help="detect the musical key (+ Camelot code); on songs already split, only analyzes",
+    )
+    p.add_argument(
+        "--bpm", action="store_true", help="detect the tempo (BPM); on songs already split, only analyzes"
+    )
     p.add_argument(
         "--bpm-range",
         metavar="LO-HI",

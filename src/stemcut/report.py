@@ -8,10 +8,13 @@ driven from scripts, n8n, a web backend or an agent:
   {"type":"info","message":"downloading htdemucs (81 MB, one time)"}
   {"type":"progress","stage":"stems","pct":42}
   {"type":"stem","name":"vocals","path":"stems/song/vocals.wav"}
-  {"type":"done","input":"song.mp3","out_dir":"stems/song","files":{...},"key":{...},"tempo":{"bpm":128.0,...},"seconds":31.2}
+  {"type":"done","input":"song.mp3","out_dir":"stems/song","files":{...},"key":{...},"tempo":{"bpm":128.0,...},"seconds":31.2,"split":true}
   {"type":"skipped","input":"other.mp3","out_dir":"stems/other","reason":"already split"}
   {"type":"error","input":"bad.mp3","message":"..."}
-  {"type":"summary","ok":1,"skipped":1,"failed":0,"seconds":40.1}
+  {"type":"summary","ok":1,"analyzed":0,"skipped":1,"failed":0,"seconds":40.1}
+
+"split": false on a done event means the stems were already there and only the
+key/BPM was added; "analyzed" counts those among "ok".
 """
 
 from __future__ import annotations
@@ -45,7 +48,7 @@ class Reporter:
     def file_done(self, result: dict) -> None: ...
     def file_skipped(self, path: Path, out_dir: Path) -> None: ...
     def file_error(self, path: Path, message: str) -> None: ...
-    def summary(self, ok: int, skipped: int, failed: int, seconds: float) -> None: ...
+    def summary(self, ok: int, skipped: int, failed: int, seconds: float, analyzed: int = 0) -> None: ...
 
 
 class JsonReporter(Reporter):
@@ -94,8 +97,15 @@ class JsonReporter(Reporter):
     def file_error(self, path, message):
         self.emit(type="error", input=str(path), message=message)
 
-    def summary(self, ok, skipped, failed, seconds):
-        self.emit(type="summary", ok=ok, skipped=skipped, failed=failed, seconds=round(seconds, 1))
+    def summary(self, ok, skipped, failed, seconds, analyzed=0):
+        self.emit(
+            type="summary",
+            ok=ok,
+            analyzed=analyzed,
+            skipped=skipped,
+            failed=failed,
+            seconds=round(seconds, 1),
+        )
 
 
 class HumanReporter(Reporter):
@@ -176,8 +186,11 @@ class HumanReporter(Reporter):
     def file_done(self, result):
         if self.quiet:
             return
-        names = " ".join(Path(p).name for p in result["files"].values())
-        line = f"  → {result['out_dir']}  {names}"
+        if result.get("split", True):
+            names = " ".join(Path(p).name for p in result["files"].values())
+            line = f"  → {result['out_dir']}  {names}"
+        else:
+            line = f"  → {result['out_dir']}  stems kept, analysis added"
         key = result.get("key")
         if key:
             line += f"  · key {key['name']} ({key['camelot']})"
@@ -194,10 +207,14 @@ class HumanReporter(Reporter):
         self._close_stage(ok=False)
         self._print(f"  ✗ {path.name}: {message}")
 
-    def summary(self, ok, skipped, failed, seconds):
+    def summary(self, ok, skipped, failed, seconds, analyzed=0):
         if self.quiet and not failed:
             return
-        parts = [f"{ok} split"]
+        parts = []
+        if ok - analyzed or not analyzed:
+            parts.append(f"{ok - analyzed} split")
+        if analyzed:
+            parts.append(f"{analyzed} analyzed (stems kept)")
         if skipped:
             parts.append(f"{skipped} skipped")
         if failed:

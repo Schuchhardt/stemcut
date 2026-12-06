@@ -163,15 +163,112 @@ def test_bpm_in_manifest_and_result(tmp_path, fake_engines):
     assert manifest["settings"]["detect_bpm"] is True and manifest["settings"]["bpm_range"] is None
 
 
-def test_bpm_off_leaves_settings_and_tempo_out(tmp_path, song, fake_engines):
-    assert "detect_bpm" not in Options().fingerprint()  # manifests from before --bpm stay valid
+def test_bpm_off_leaves_tempo_out(tmp_path, song, fake_engines):
     _, result, _ = run(Options(out_dir=tmp_path), song)
-    assert result["tempo"] is None
-    _, redo, _ = run(Options(out_dir=tmp_path, detect_bpm=True, bpm_range=(70.0, 140.0)), song)
-    assert redo is not None  # asking for BPM is a change: not skipped
+    assert result["tempo"] is None and result["split"] is True
     manifest = json.loads((tmp_path / "My Song" / "stemcut.json").read_text())
-    assert manifest["settings"]["bpm_range"] == [70.0, 140.0]
-    assert manifest["tempo"] is None  # 3 s is too short to call a tempo
+    assert manifest["settings"]["detect_bpm"] is False and manifest["tempo"] is None
+
+
+def manifest_of(tmp_path):
+    return json.loads((tmp_path / "My Song" / "stemcut.json").read_text())
+
+
+def stem_mtimes(tmp_path):
+    return {p.name: p.stat().st_mtime_ns for p in (tmp_path / "My Song").glob("*.wav")}
+
+
+def fake_tempo(monkeypatch, bpm=128.0):
+    """Count tempo calls and return a fixed tempo (the 3 s test song is too short)."""
+    from stemcut import pipeline
+    from stemcut.tempo import Tempo
+
+    seen = []
+
+    def detect(audio, sr, bpm_range=None):
+        seen.append(bpm_range)
+        return Tempo(bpm if bpm_range is None else bpm_range[1] - 10, 0.8)
+
+    monkeypatch.setattr(pipeline, "detect_tempo", detect)
+    return seen
+
+
+def test_asking_for_bpm_later_only_analyzes(tmp_path, song, fake_engines, monkeypatch):
+    seen = fake_tempo(monkeypatch)
+    run(Options(out_dir=tmp_path), song)
+    before, created = stem_mtimes(tmp_path), manifest_of(tmp_path)["created"]
+    _, result, rec = run(Options(out_dir=tmp_path, detect_bpm=True), song)
+    assert fake_engines["demucs"].calls == 1  # no second split
+    assert result["split"] is False and result["tempo"] == {"bpm": 128.0, "confidence": 0.8}
+    assert set(result["files"]) == {"drums", "bass", "other", "vocals"}
+    assert "stem" not in rec.names() and "stage" not in rec.names()  # nothing separated or written
+    assert stem_mtimes(tmp_path) == before  # stems untouched
+    manifest = manifest_of(tmp_path)
+    assert manifest["tempo"] == result["tempo"] and manifest["created"] == created
+    assert manifest["analyzed"] and manifest["settings"]["detect_bpm"] is True
+    assert seen == [None]
+
+
+def test_analyses_add_up_and_are_not_repeated(tmp_path, song, fake_engines, monkeypatch):
+    seen = fake_tempo(monkeypatch)
+    run(Options(out_dir=tmp_path, detect_bpm=True), song)
+    _, with_key, _ = run(Options(out_dir=tmp_path, detect_key=True), song)  # adds key, keeps tempo
+    assert with_key["split"] is False and with_key["key"]["camelot"] and with_key["tempo"]["bpm"] == 128.0
+    assert len(seen) == 1  # the tempo was not read again
+    for opts in (Options(out_dir=tmp_path), Options(out_dir=tmp_path, detect_key=True, detect_bpm=True)):
+        _, again, rec = run(opts, song)
+        assert again is None and "file_skipped" in rec.names()
+    manifest = manifest_of(tmp_path)
+    assert manifest["key"] == with_key["key"] and manifest["tempo"]["bpm"] == 128.0
+    assert manifest["settings"]["detect_key"] is True and manifest["settings"]["detect_bpm"] is True
+    assert fake_engines["demucs"].calls == 1 and len(seen) == 1
+
+
+def test_bpm_range_reruns_only_when_it_changes(tmp_path, song, fake_engines, monkeypatch):
+    seen = fake_tempo(monkeypatch)
+    run(Options(out_dir=tmp_path, detect_bpm=True, bpm_range=(160.0, 190.0)), song)
+    _, same, _ = run(Options(out_dir=tmp_path, detect_bpm=True, bpm_range=(160.0, 190.0)), song)
+    _, plain, _ = run(Options(out_dir=tmp_path, detect_bpm=True), song)  # takes the earlier reading
+    assert same is None and plain is None and seen == [(160.0, 190.0)]
+    _, other, _ = run(Options(out_dir=tmp_path, detect_bpm=True, bpm_range=(70.0, 140.0)), song)
+    assert other["split"] is False and other["tempo"]["bpm"] == 130.0
+    assert manifest_of(tmp_path)["settings"]["bpm_range"] == [70.0, 140.0]
+    assert fake_engines["demucs"].calls == 1
+
+
+def test_audio_change_or_missing_stem_splits_again(tmp_path, song, fake_engines, monkeypatch):
+    fake_tempo(monkeypatch)
+    run(Options(out_dir=tmp_path), song)
+    _, changed, _ = run(Options(out_dir=tmp_path, shifts=2, detect_bpm=True), song)
+    assert changed["split"] is True and fake_engines["demucs"].calls == 2
+    (tmp_path / "My Song" / "bass.wav").unlink()
+    _, missing, _ = run(Options(out_dir=tmp_path, shifts=2, detect_key=True), song)
+    assert missing["split"] is True and fake_engines["demucs"].calls == 3
+    _, forced, _ = run(Options(out_dir=tmp_path, shifts=2, detect_bpm=True, force=True), song)
+    assert forced["split"] is True and fake_engines["demucs"].calls == 4
+
+
+def test_manifest_from_before_bpm_is_still_valid(tmp_path, song, fake_engines, monkeypatch):
+    fake_tempo(monkeypatch)
+    run(Options(out_dir=tmp_path), song)
+    path = tmp_path / "My Song" / "stemcut.json"
+    old = manifest_of(tmp_path)
+    for k in ("detect_bpm", "bpm_range"):
+        del old["settings"][k]
+    del old["tempo"]
+    path.write_text(json.dumps(old))
+    _, skipped, _ = run(Options(out_dir=tmp_path), song)
+    _, added, _ = run(Options(out_dir=tmp_path, detect_bpm=True), song)
+    assert skipped is None and added["split"] is False and fake_engines["demucs"].calls == 1
+
+
+def test_summary_counts_analysis_only_songs(tmp_path, song, fake_engines, monkeypatch):
+    fake_tempo(monkeypatch)
+    run(Options(out_dir=tmp_path), song)
+    rec = Recorder()
+    assert Separator(Options(out_dir=tmp_path, detect_bpm=True), rec).run([song]) == (1, 0, 0)
+    name, args = rec.events[-1]
+    assert name == "summary" and args[:3] == (1, 0, 0) and args[4] == 1
 
 
 def test_options_validation():
