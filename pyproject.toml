@@ -44,6 +44,7 @@ dev = ["pytest>=8", "ruff>=0.6"]
 stemcut = "stemcut.cli:main"
 
 [project.urls]
+Homepage = "https://github.com/Schuchhardt/stemcut"
 Reference = "https://github.com/danielravina/stemkit"
 
 [tool.hatch.build.targets.wheel]

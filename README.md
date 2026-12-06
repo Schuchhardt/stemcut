@@ -19,13 +19,13 @@ automatizar (ver [Diferencias con StemKit](#diferencias-con-stemkit)).
 Requiere Python 3.10+. Lo más limpio es instalarlo como herramienta aislada:
 
 ```bash
-uv tool install git+https://github.com/<tu-usuario>/stemcut
+uv tool install git+https://github.com/Schuchhardt/stemcut
 ```
 
 o con pipx:
 
 ```bash
-pipx install git+https://github.com/<tu-usuario>/stemcut
+pipx install git+https://github.com/Schuchhardt/stemcut
 ```
 
 Para desarrollo, desde el repo:
