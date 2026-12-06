@@ -1,226 +1,288 @@
 # stemcut
 
-Separa cualquier canción (**WAV, MP3**, FLAC, M4A, OGG, AIFF y hasta el audio de un video) en
-stems — **voces, batería, bajo, guitarra, piano y "otros"** — desde la terminal. Todo corre en tu
-máquina: sin cuentas, sin API keys, sin subir audio a ningún lado.
+**Split any song into clean stems — vocals, drums, bass, guitar, piano — straight from your
+terminal.** Local, batch-friendly and scriptable, with key and BPM detection built in.
 
 ```bash
-stemcut cancion.mp3
-# stems/cancion/{vocals,drums,bass,other}.wav  + stemcut.json
+stemcut song.mp3
+# stems/song/{vocals,drums,bass,other}.wav  + stemcut.json
 ```
 
-Inspirado en [StemKit](https://github.com/danielravina/stemkit) (app de escritorio Electron que
-separa canciones de YouTube). stemcut toma su motor de separación — Demucs + Mel-Band RoFormer
-para voces — y lo lleva a una CLI pensada para procesar archivos locales en lote y para
-automatizar (ver [Diferencias con StemKit](#diferencias-con-stemkit)).
+stemcut is a command-line stem splitter built on the best open source-separation models:
+Meta's **Demucs v4** (htdemucs) for the full band and **Mel-Band RoFormer** for vocals. Point it
+at a file — WAV, MP3, FLAC, M4A, OGG, AIFF, even a video — or at a whole music folder, and it
+writes the stems as WAV, FLAC or MP3, plus a `stemcut.json` per song with its key, Camelot code
+and BPM. Everything runs on your machine: no accounts, no API keys, no uploads.
 
-## Instalación
+- **State-of-the-art quality.** RoFormer vocals score ~3 dB SDR above Demucs
+  ([numbers](#models-and-quality)), and instrumentals null perfectly against the original.
+- **Made for batches.** Models load once per run, songs already split are skipped on rerun, and
+  a broken file is reported without stopping the batch.
+- **For DJs and producers.** Presets for karaoke, acapellas, two-stem DJ sets and drumless
+  practice tracks; custom mixes like `rhythm=drums+bass`; key with Camelot code; BPM precise to
+  a tenth on electronic music.
+- **Automatable.** `--json` streams one event per line and exit codes tell what failed: drive
+  it from shell scripts, n8n, a job queue or an AI agent.
+- **Runs wherever PyTorch does:** NVIDIA GPUs (CUDA), Apple Silicon (MPS) or a plain CPU.
 
-Requiere Python 3.10+. Lo más limpio es instalarlo como herramienta aislada:
+Inspired by [StemKit](https://github.com/danielravina/stemkit), a desktop app that splits songs
+from YouTube: stemcut takes its separation engine to a CLI for local files, batches and
+automation (see [how it differs](#how-it-differs-from-stemkit)).
+
+## Install
+
+Python 3.10+. Install it as an isolated tool:
 
 ```bash
 uv tool install git+https://github.com/Schuchhardt/stemcut
 ```
 
-o con pipx:
+or with pipx:
 
 ```bash
 pipx install git+https://github.com/Schuchhardt/stemcut
 ```
 
-Para desarrollo, desde el repo:
+**PyTorch and GPUs**: the GPU is used automatically when there is one.
 
-```bash
-uv venv && uv pip install -e ".[dev]"
-```
-
-**PyTorch y GPU** — se usa la GPU automáticamente cuando existe:
-
-| Máquina | Qué hacer |
+| Machine | What to do |
 | --- | --- |
-| Mac Apple Silicon | nada: usa MPS (GPU de Apple) |
-| Linux / Windows con NVIDIA | nada en Linux (el `torch` de PyPI trae CUDA); en Windows instala el build CUDA desde [pytorch.org](https://pytorch.org/get-started/locally/) |
-| Solo CPU (Linux) | opcional, ahorra ~2.5 GB: `uv pip install torch --index-url https://download.pytorch.org/whl/cpu` antes de instalar stemcut |
+| Apple Silicon Mac | nothing: it uses MPS (the Apple GPU) |
+| Linux / Windows with NVIDIA | nothing on Linux (the PyPI `torch` ships CUDA); on Windows install the CUDA build from [pytorch.org](https://pytorch.org/get-started/locally/) |
+| CPU only (Linux) | optional, saves ~2.5 GB: `uv pip install torch --index-url https://download.pytorch.org/whl/cpu` before installing stemcut |
 
-**ffmpeg** es opcional: sin él igual se leen WAV, FLAC, OGG, AIFF y MP3 (vía libsndfile). Con
-ffmpeg en el `PATH` además se leen M4A/AAC, Opus y videos, y el remuestreo usa soxr.
+**ffmpeg** is optional: without it stemcut still reads WAV, FLAC, OGG, AIFF and MP3 (through
+libsndfile). With ffmpeg on the `PATH` it also reads M4A/AAC, Opus and video files, and resamples
+with soxr.
 
-`stemcut doctor` revisa todo esto de una vez.
+`stemcut doctor` checks all of this at once.
 
-## Uso
+## Usage
 
 ```bash
-stemcut cancion.mp3                          # 4 stems con htdemucs (rápido)
-stemcut cancion.mp3 --roformer               # voces con Mel-Band RoFormer (las más limpias)
-stemcut cancion.mp3 --best                   # máxima calidad: htdemucs_ft + RoFormer
-stemcut cancion.mp3 -m htdemucs_6s           # 6 stems: + guitar, piano
+stemcut song.mp3                             # 4 stems with htdemucs (fast)
+stemcut song.mp3 --roformer                  # vocals with Mel-Band RoFormer (the cleanest)
+stemcut song.mp3 --best                      # top quality: htdemucs_ft + RoFormer
+stemcut song.mp3 -m htdemucs_6s              # 6 stems: + guitar, piano
 
-stemcut cancion.wav -p karaoke               # solo instrumental
-stemcut cancion.wav -p two-stems -r          # voces + instrumental (suman exactamente el original)
-stemcut cancion.wav -s vocals,no_drums       # salidas a medida
-stemcut cancion.wav -s "rhythm=drums+bass"   # suma de stems → rhythm.wav
+stemcut song.wav -p karaoke                  # instrumental only
+stemcut song.wav -p two-stems -r             # vocals + instrumental (they sum exactly to the original)
+stemcut song.wav -s vocals,no_drums          # custom outputs
+stemcut song.wav -s "rhythm=drums+bass"      # a sum of stems -> rhythm.wav
 
-stemcut ~/Music/sets/ -o ~/Stems -f mp3      # carpeta completa (recursivo) a MP3 320
-stemcut *.flac -f flac --bit-depth 24 --key  # FLAC 24-bit + tonalidad y código Camelot
+stemcut ~/Music/sets/ -o ~/Stems -f mp3      # a whole folder (recursive) to 320 kbps MP3
+stemcut *.flac -f flac --bit-depth 24 --key  # 24-bit FLAC + key and Camelot code
+stemcut song.mp3 --key --bpm                 # key and BPM in stemcut.json
+stemcut ~/Music/dnb/ --bpm-range 160-190     # BPM searched within the genre's range
 ```
 
-Volver a correr el mismo comando **salta** las canciones ya separadas con la misma configuración
-(útil para lotes que se interrumpen); `--force` las rehace. Un archivo roto no detiene el lote:
-se reporta y el proceso sigue (código de salida 1 al final).
+Running the same command again **skips** songs already split with the same settings (handy when
+a batch gets interrupted); `--force` redoes them. A broken file does not stop the batch: it is
+reported and the run goes on (exit code 1 at the end).
 
 ### Presets (`-p`)
 
-| Preset | Escribe | Para qué |
+| Preset | Writes | For |
 | --- | --- | --- |
-| `all` (default) | todos los stems del modelo | edición, remezcla |
-| `karaoke` | `instrumental` | pistas de karaoke / backing tracks |
-| `acapella` | `vocals` | acapellas para mashups |
-| `two-stems` | `vocals` + `instrumental` | DJ: suman bit a bit el original |
-| `drumless` | `no_drums` | bateristas que tocan encima |
-| `drums-bass` | `drums_bass` | base rítmica |
+| `all` (default) | every stem of the model | editing, remixing |
+| `karaoke` | `instrumental` | karaoke and backing tracks |
+| `acapella` | `vocals` | acapellas for mashups |
+| `two-stems` | `vocals` + `instrumental` | DJing: the two sum bit for bit to the original |
+| `drumless` | `no_drums` | drummers playing along |
+| `drums-bass` | `drums_bass` | the rhythm section |
 
-### Salidas a medida (`-s`, separadas por coma)
+### Custom outputs (`-s`, comma separated)
 
-- `vocals`, `drums`, `bass`, `other` (y `guitar`, `piano` con `-m htdemucs_6s`): stem directo del modelo.
-- `instrumental`: la mezcla original menos las voces. `no_<stem>` (`no_drums`, `no_bass`, …): la
-  mezcla menos ese stem. Restar de la mezcla hace que el stem y su complemento **nulifiquen
-  perfectamente** contra el original, y necesita una sola pasada de modelo: `-r -p karaoke` ni
-  siquiera carga Demucs.
-- `nombre=a+b`: suma de stems escrita como `nombre.<ext>`.
+- `vocals`, `drums`, `bass`, `other` (and `guitar`, `piano` with `-m htdemucs_6s`): a stem
+  straight from the model.
+- `instrumental`: the original mix minus the vocals. `no_<stem>` (`no_drums`, `no_bass`, …): the
+  mix minus that stem. Subtracting from the mix makes a stem and its complement **null
+  perfectly** against the original, and takes a single model pass: `-r -p karaoke` does not even
+  load Demucs.
+- `name=a+b`: a sum of stems, written as `name.<ext>`.
 
-### Formatos
+### Formats
 
-| `-f` | Default | Notas |
+| `-f` | Default | Notes |
 | --- | --- | --- |
-| `wav` | float 32-bit | nunca recorta: los stems pueden pasar 0 dBFS legítimamente |
+| `wav` | 32-bit float | never clips: stems can legitimately go over 0 dBFS |
 | `wav --bit-depth 16/24` | | |
 | `flac` | 24-bit | |
-| `mp3` | 320 kbps (`--bitrate`) | encoder LAME vía `lameenc`, no requiere ffmpeg |
+| `mp3` | 320 kbps (`--bitrate`) | LAME encoder through `lameenc`, no ffmpeg needed |
 
-En formatos enteros (todo menos WAV float), si algún stem supera 0 dBFS se aplica **la misma
-ganancia a todos los stems de la canción** (no un limitador por stem), así siguen balanceados y
-sumables; queda registrado en `gain_db` del manifest.
+In integer formats (anything but float WAV), if a stem goes over 0 dBFS **the same gain is
+applied to every stem of the song** (not a per-stem limiter), so they stay balanced and summable;
+the gain is recorded as `gain_db` in the manifest.
 
-## Modelos y calidad
+## Key and BPM
 
-| Modelo | Descarga | Stems | Voces | Batería | Bajo | Otros | Instrumental | Velocidad CPU* |
+```bash
+stemcut song.mp3 --key --bpm
+stemcut ~/Music/dnb/ --bpm-range 160-190     # implies --bpm
+```
+
+Both land in `stemcut.json` and in the `done` event of `--json`:
+
+```json
+"key":   {"name": "A minor", "short": "Am", "camelot": "8A", "tonic": 9, "mode": "minor", "score": 0.81},
+"tempo": {"bpm": 128.0, "confidence": 0.67}
+```
+
+**Key**: Krumhansl-Kessler profiles over a chroma of the mix (without the drums when they were
+separated), plus the Camelot code for harmonic mixing. Modulating or atonal music still gets
+*a* key: treat it as a hint.
+
+**BPM**: pure numpy, no extra dependency, about a second per song. Spectral flux over mel bands
+→ autocorrelation in 8 s windows → a metrical comb that scores each candidate tempo at 1, 2 and
+4 beats, weighed by a prior around 120 BPM → the beat period fitted over the whole track.
+
+- **Precise.** Quantized music (house, techno, most electronic music) lands within 0.1 BPM —
+  126.5 reads 126.5 — instead of on the 2-3 BPM steps of a plain autocorrelation.
+- **`confidence`** (0-1) says how clearly the track pulses at that tempo, and it is a useful
+  flag: on GTZAN, readings at 0.4 or above have the right pulse 98-100% of the time; below 0.2
+  (rubato, no drums, a changing tempo) only 67%, so check those by ear.
+- **Half or double time** is the typical miss: drum & bass at 174 can read 87 because its snare
+  lands every other beat, and swung hip-hop at 88 can read 176. The audio alone cannot settle
+  it — it is a genre convention — so `--bpm-range` limits the search, like Rekordbox's BPM
+  range: `160-190` for drum & bass, `70-110` for hip-hop, `115-135` for house.
+- One BPM per song: a track that changes tempo gets its dominant one.
+
+Measured on GTZAN (999 clips of 30 s, 10 genres, hand-annotated tempo from GTZAN-Rhythm) with
+[`scripts/bpm_benchmark.py`](scripts/bpm_benchmark.py):
+
+| | Accuracy1 | Accuracy2 |
+| --- | ---: | ---: |
+| stemcut | **70.7%** | **91.9%** |
+| librosa 1.0 `feature.tempo` | 65.9% | 84.0% |
+
+Accuracy1: within 4% of the annotated tempo. Accuracy2: the same, also accepting ×2, ×3, ×½
+and ×⅓ (the right pulse at another metrical level). stemcut scores higher than librosa on
+Accuracy2 in 9 of the 10 genres (disco ties at 99%) and on Accuracy1 in 9 (disco: 94% vs 95%).
+
+Reading the tempo from the separated drums did not help: on 100 of those clips (`--drums 10`)
+the drums scored 70% / 91% and the clearer of mix and drums 71% / 94%, against 71% / 93% for the
+mix. So stemcut reads the mix, and `--bpm` works the same with any preset or model.
+
+## Models and quality
+
+| Model | Download | Stems | Vocals | Drums | Bass | Other | Instrumental | CPU speed* |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `htdemucs` (default) | 81 MB | 4 | 11.25 | 14.51 | 10.03 | 10.49 | 19.14 | 2.9× |
 | `-m htdemucs_ft` | 321 MB | 4 | 11.61 | 14.93 | 10.18 | 10.69 | 19.50 | 0.72× |
 | `--roformer` (+ htdemucs) | +913 MB | 4 | **14.31** | 14.48 | 10.04 | 10.49 | **22.20** | 0.27× |
 | `--best` (ft + roformer)† | 1.2 GB | 4 | **14.31** | 14.93 | 10.18 | 10.69 | **22.20** | ~0.2× |
 
-SDR en dB (más alto = mejor), medido con [`scripts/benchmark.py`](scripts/benchmark.py) sobre 3
-segmentos de ~48 s del split de **test** de MUSDB18 (BKS – *Too Much*, Juliet's Rescue –
-*Heartbeats*, The Mountaineering Club – *Mallory*). Es una muestra chica: sirve para comparar
-motores entre sí, no como cifra de paper.
-\* CPU x86 de 4 núcleos, sin GPU (velocidad = segundos de audio procesados por segundo de
-cómputo: 2.9× = una canción de 4 min en ~1.5 min; 0.27× = ~15 min). Con GPU (CUDA/MPS) es
-bastante más rápido; no está medido aquí.
-† Fila derivada, no corrida aparte: `--best` usa las voces del RoFormer y el resto de
-`htdemucs_ft`, así que hereda esas columnas; la velocidad es la suma estimada de ambas pasadas.
+SDR in dB (higher is better), measured with [`scripts/benchmark.py`](scripts/benchmark.py) on
+three ~48 s excerpts from the MUSDB18 **test** split (BKS – *Too Much*, Juliet's Rescue –
+*Heartbeats*, The Mountaineering Club – *Mallory*). A small sample: good for comparing engines
+with each other, not a paper-grade figure.
+\* 4-core x86 CPU, no GPU (speed = seconds of audio processed per second of compute: 2.9× = a
+4-minute song in ~1.5 min; 0.27× = ~15 min). A GPU (CUDA/MPS) is much faster; not measured here.
+† Derived row, not a separate run: `--best` takes the RoFormer vocals and everything else from
+`htdemucs_ft`, so it inherits those columns; its speed is the estimated sum of both passes.
 
-Lectura rápida: **el RoFormer suma ~3 dB de SDR en voces e instrumental** (en separación de
-fuentes, 3 dB es un salto grande), pero en CPU es lento. Si no tienes GPU,
-`htdemucs` es el punto dulce, y `-r -p karaoke` / `-p acapella` corren solo el RoFormer.
+In short: **RoFormer adds ~3 dB SDR on vocals and instrumentals** (a big step in source
+separation), but it is slow on a CPU. Without a GPU, `htdemucs` is the sweet spot, and
+`-r -p karaoke` / `-r -p acapella` run RoFormer alone.
 
-`htdemucs_ft` (321 MB, ~4× más lento que htdemucs) da stems algo más limpios;
-`htdemucs_6s` (53 MB) agrega guitarra y piano (el piano es el stem más débil). Los pesos se
-bajan una sola vez al caché de Hugging Face (`~/.cache/huggingface`, configurable con `HF_HOME`)
-o por adelantado con `stemcut download roformer htdemucs_ft`. `stemcut models` muestra qué
-está descargado.
+`htdemucs_ft` (321 MB, ~4× slower than htdemucs) gives somewhat cleaner stems; `htdemucs_6s`
+(53 MB) adds guitar and piano (piano is the weakest stem). Weights are downloaded once to the
+Hugging Face cache (`~/.cache/huggingface`; set `HF_HOME` to move it), or ahead of time with
+`stemcut download roformer htdemucs_ft`. `stemcut models` shows what is downloaded.
 
-## Automatización: `--json`
+## Automation: `--json`
 
-Con `--json` stdout es un stream de eventos JSON (uno por línea) y el código de salida dice si
-algo falló — fácil de consumir desde un script, n8n, un worker o un agente:
+With `--json`, stdout is a stream of JSON events (one per line) and the exit code says whether
+anything failed — easy to consume from a script, n8n, a worker or an agent:
 
 ```bash
-stemcut cancion.mp3 -p two-stems --key --json
+stemcut song.mp3 -p two-stems --key --bpm --json
 ```
 
 ```json
 {"type": "start", "files": 1, "model": "htdemucs", "roformer": false, "device": "cpu", "outputs": ["vocals", "instrumental"], ...}
-{"type": "file", "index": 1, "total": 1, "input": "cancion.mp3"}
+{"type": "file", "index": 1, "total": 1, "input": "song.mp3"}
 {"type": "progress", "stage": "stems", "pct": 42}
-{"type": "stem", "name": "vocals", "path": "stems/cancion/vocals.wav"}
-{"type": "stem", "name": "instrumental", "path": "stems/cancion/instrumental.wav"}
-{"type": "done", "input": "cancion.mp3", "out_dir": "stems/cancion", "files": {...}, "key": {"name": "A minor", "camelot": "8A", ...}, "seconds": 18.0}
+{"type": "stem", "name": "vocals", "path": "stems/song/vocals.wav"}
+{"type": "stem", "name": "instrumental", "path": "stems/song/instrumental.wav"}
+{"type": "done", "input": "song.mp3", "out_dir": "stems/song", "files": {...}, "key": {"name": "A minor", "camelot": "8A", ...}, "tempo": {"bpm": 128.0, "confidence": 0.67}, "seconds": 18.0}
 {"type": "summary", "ok": 1, "skipped": 0, "failed": 0, "seconds": 18.4}
 ```
 
-Códigos de salida: `0` todo ok · `1` algún archivo falló · `2` error de uso · `130` cancelado.
+Exit codes: `0` all good · `1` a file failed · `2` usage error · `130` interrupted.
 
-Cada canción además deja un `stemcut.json` con duración, tonalidad, archivos, dispositivo,
-tiempo y la configuración exacta usada.
+Every song also gets a `stemcut.json` with its duration, key, BPM, files, device, timing and the
+exact settings used.
 
-## Cómo funciona
+## How it works
 
 ```
-input (wav/mp3/…) ──► ffmpeg o libsndfile ──► 44.1 kHz estéreo float32
+input (wav/mp3/…) ──► ffmpeg or libsndfile ──► 44.1 kHz stereo float32
                                                    │
                        ┌───────────────────────────┴───────────────────────────┐
-                       ▼ (--roformer y se piden voces)                         ▼ (resto de stems)
-         Mel-Band RoFormer (vocals, fp16 en GPU)                demucs htdemucs / _ft / _6s
+                       ▼ (--roformer, vocals wanted)                           ▼ (other stems)
+         Mel-Band RoFormer (vocals, fp16 on GPU)                demucs htdemucs / _ft / _6s
                        └───────────────────────────┬───────────────────────────┘
                                                    ▼
-            salidas: stem · mezcla − stem · suma de stems ──► wav / flac / mp3 (escritura atómica)
-                                                   └──► stemcut.json (+ tonalidad Krumhansl / Camelot)
+           outputs: stem · mix − stem · sum of stems ──► wav / flac / mp3 (atomic writes)
+                                                   └──► stemcut.json (+ key / Camelot, BPM)
 ```
 
-- Los modelos se cargan **una vez por ejecución** y quedan residentes para todo el lote.
-- En GPU, la pista completa queda en RAM y solo los chunks pasan por la GPU (menos VRAM).
-- Si MPS falla a mitad de canción (ops sin kernel en Apple GPU), se sigue en CPU automáticamente.
-- Archivos escritos de forma atómica (`.part` + rename): una ejecución cortada nunca deja un
-  stem a medias que parezca terminado.
+- Models load **once per run** and stay resident for the whole batch.
+- On a GPU the full track stays in RAM and only the chunks go through the GPU (less VRAM).
+- If MPS fails mid-song (ops without an Apple GPU kernel), the song finishes on the CPU
+  automatically.
+- Files are written atomically (`.part` + rename): an interrupted run never leaves a
+  half-written stem that looks finished.
 
-## Diferencias con StemKit
+## How it differs from StemKit
 
-Se tomó de StemKit: la combinación de motores (RoFormer para voces + htdemucs para el resto), el
-código del modelo Mel-Band RoFormer parchado para Apple Silicon, su loop de inferencia por
-chunks, el fallback MPS→CPU, la liberación de memoria entre fases, la detección de tonalidad y
-el protocolo de eventos JSON.
+Taken from StemKit: the engine combination (RoFormer for vocals + htdemucs for the rest), the
+Mel-Band RoFormer model code patched for Apple Silicon, its chunked inference loop, the MPS→CPU
+fallback, freeing memory between phases, key detection and the JSON event protocol.
 
-Lo que cambia:
+What changes:
 
 | | StemKit | stemcut |
 | --- | --- | --- |
-| Interfaz | app Electron + React, fuente YouTube | CLI, archivos locales y carpetas, lotes |
-| Demucs | 4.0 con pesos pickle de `dl.fbaipublicfiles.com` y un *shim* `weights_only=False` | 4.1: pesos **safetensors** desde Hugging Face, sin pickle |
-| Progreso Demucs | monkeypatch de las barras tqdm internas | callback nativo de `apply_model` |
-| Checkpoint RoFormer | descarga HTTP propia, `torch.load(weights_only=False)` | revisión fijada en HF, verificación SHA-256, `weights_only=True` (nunca ejecuta código del checkpoint) |
-| Normalización | mezcla sin estandarizar | misma estandarización media/desvío que el `Separator` oficial de Demucs |
-| Modelos | un proceso Python por canción | modelos residentes durante todo el lote |
-| Instrumental | suma de stems en el reproductor | `mezcla − voces`: nulifica exacto, 1 sola pasada con `-r` |
-| Extras | reproductor, pitch shift, export | presets de salida, sumas a medida, `no_<stem>`, Camelot, skip de lo ya hecho, manifest |
+| Interface | Electron + React app, YouTube as the source | CLI, local files and folders, batches |
+| Demucs | 4.0 with pickle weights from `dl.fbaipublicfiles.com` and a `weights_only=False` shim | 4.1: **safetensors** weights from Hugging Face, no pickle |
+| Demucs progress | monkeypatches demucs' internal tqdm bars | native `apply_model` callback |
+| RoFormer checkpoint | own HTTP download, `torch.load(weights_only=False)` | pinned Hugging Face revision, SHA-256 check, `weights_only=True` (never runs code from the checkpoint) |
+| Normalization | unstandardized mix | the same mean/std standardization as Demucs' official `Separator` |
+| Models | one Python process per song | models resident for the whole batch |
+| Instrumental | sum of stems in the player | `mix − vocals`: nulls exactly, a single pass with `-r` |
+| Extras | player, pitch shift, export | output presets, custom sums, `no_<stem>`, Camelot, BPM, skip of finished songs, manifest |
 
-## Desarrollo
+## Development
 
 ```bash
 uv venv && uv pip install -e ".[dev]"
-pytest                                    # tests unitarios (motores falsos, sin descargas)
-STEMCUT_TEST_MODELS=1 pytest tests/test_models.py   # punta a punta con modelos reales
+pytest                                               # unit tests (fake engines, no downloads)
+STEMCUT_TEST_MODELS=1 pytest tests/test_models.py    # end to end with the real models
 ruff check . && ruff format --check .
-python scripts/benchmark.py RUTA_MUSDB --roformer   # SDR contra stems de referencia
+python scripts/benchmark.py MUSDB_DIR --roformer     # SDR against reference stems
+python scripts/bpm_benchmark.py GTZAN/genres gtzan_bind.parquet --librosa   # BPM accuracy
 ```
 
 ```
 src/stemcut/
-  cli.py          argumentos, subcomandos (models, doctor, download), códigos de salida
-  pipeline.py     orquestación por archivo, skip, clipping, manifest
-  plan.py         presets y salidas (stem / mezcla − stem / suma)
-  audio.py        decode (ffmpeg | libsndfile) y escritura atómica wav/flac/mp3
+  cli.py          arguments, subcommands (models, doctor, download), exit codes
+  pipeline.py     per-file orchestration, skip, clipping, manifest
+  plan.py         presets and outputs (stem / mix − stem / sum)
+  audio.py        decoding (ffmpeg | libsndfile), atomic wav/flac/mp3 writes
   engines/        demucs_engine.py · roformer_engine.py
-  key.py          tonalidad Krumhansl-Kessler + Camelot
-  report.py       salida humana (barras) y eventos JSON
-  vendor/         Mel-Band RoFormer parchado (MIT, ver THIRD_PARTY_NOTICES.md)
-scripts/benchmark.py
+  key.py          Krumhansl-Kessler key + Camelot
+  tempo.py        BPM: spectral flux, autocorrelation, metrical comb, period fit
+  report.py       human output (progress bars) and JSON events
+  vendor/         patched Mel-Band RoFormer (MIT, see THIRD_PARTY_NOTICES.md)
+scripts/benchmark.py · scripts/bpm_benchmark.py
 ```
 
-## Notas
+## Notes
 
-- Las únicas conexiones de red son la descarga de pesos desde Hugging Face la primera vez que
-  usas cada modelo. Tu audio nunca sale de la máquina.
-- Separar música con derechos de autor para uso personal o práctica es una cosa; publicar los
-  stems es otra: revisa los derechos antes de distribuir.
-- Licencia MIT. Código de terceros y pesos: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- The only network traffic is downloading weights from Hugging Face the first time each model
+  is used. Your audio never leaves your machine.
+- Splitting copyrighted music for personal use or practice is one thing; publishing the stems is
+  another: check the rights before you distribute them.
+- MIT license. Third-party code and weights: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

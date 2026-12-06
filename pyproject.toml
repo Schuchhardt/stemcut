@@ -5,13 +5,13 @@ build-backend = "hatchling.build"
 [project]
 name = "stemcut"
 version = "0.1.0"
-description = "Split WAV/MP3 (or any audio) into stems — vocals, drums, bass, guitar, piano — from the command line. 100% local."
+description = "Split songs into stems (vocals, drums, bass, guitar, piano) from the command line with Demucs v4 and Mel-Band RoFormer, plus key and BPM detection. Runs 100% locally."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 authors = [{ name = "Sebastián Schuchhardt" }]
-keywords = ["stems", "source-separation", "demucs", "roformer", "karaoke", "acapella", "cli", "audio"]
+keywords = ["stems", "source-separation", "demucs", "roformer", "karaoke", "acapella", "dj", "bpm", "key-detection", "cli", "audio"]
 classifiers = [
   "Environment :: Console",
   "Intended Audience :: End Users/Desktop",
