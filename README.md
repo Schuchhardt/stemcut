@@ -81,7 +81,8 @@ Running the same command again **skips** songs already split with the same setti
 a batch gets interrupted); `--force` redoes them. Adding `--key`, `--bpm` or another `--bpm-range`
 to a folder you already split **does not separate it again**: the stems are kept and only the
 analysis runs, about a second per song, and it is added to `stemcut.json`. Analyses add up
-(`--key` today, `--bpm` tomorrow: the manifest keeps both). Changing anything that shapes the
+(`--key` today, `--bpm` tomorrow: the manifest keeps both), and a key found by an older version
+of the detector is read again on the next `--key`. Changing anything that shapes the
 audio (model, `--roformer`, outputs, format, `--shifts`, ...) or a missing stem file redoes the
 song. A broken file does not stop the batch: it is reported and the run goes on (exit code 1 at
 the end).
@@ -134,11 +135,31 @@ Both land in `stemcut.json` and in the `done` event of `--json`:
 "tempo": {"bpm": 128.0, "confidence": 0.67}
 ```
 
-**Key**: Krumhansl-Kessler profiles over a chroma of the mix, plus the Camelot code for harmonic
-mixing. Modulating or atonal music still gets *a* key: treat it as a hint. Removing the
-separated drums made no real difference (on 86 annotated GTZAN clips: 20.9% vs 19.8% exact, one
-clip), so the key is read from the mix, like the BPM, and both come out the same whether they are
-computed with a split or added later.
+**Key**, plus the Camelot code for harmonic mixing: pure numpy, under half a second per song.
+Log-frequency spectrum in 1/3 semitones → tuning estimate (a record 40 cents sharp keeps its
+key) → spectral whitening, so drums and noise drop out → NNLS note salience: every frame is
+explained as a sum of notes with their harmonics, so the 3rd harmonic of a C is not counted as
+a G → the summed chroma is matched against the average of the Krumhansl-Kessler and Temperley
+key profiles.
+
+Measured on GTZAN (837 clips with a key annotation from GTZAN-Bind) with
+[`scripts/key_benchmark.py`](scripts/key_benchmark.py):
+
+| | Exact | MIREX score | Off by a fifth (up / down) | Relative | Parallel |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| stemcut | **56.3%** | **0.642** | 3.0% / 5.6% | 4.9% | 10.8% |
+| a plain chroma (earlier stemcut) | 20.5% | 0.358 | 18.4% / 2.7% | 10.3% | 8.1% |
+
+The plain chroma (log magnitude of every FFT bin, Krumhansl-Kessler alone) counted harmonics
+and noise like notes, and read the key a fifth up nearly as often as it got it right. By genre
+the exact rate now goes from 89% (country), 71% (reggae) and 67% (rock) down to 26% (hip-hop)
+and 25% (blues): dominant-seventh harmony, sparse loops and major/minor ambiguity are the hard
+cases, and the most common miss left is the parallel mode (C major for C minor). Modulating or
+atonal music still gets *a* key: treat it as a hint, more so on those genres.
+
+The key and the BPM are read from the mix (removing the separated drums made no real
+difference: 20.9% vs 19.8% exact on 86 clips with the plain chroma), so they come out the same
+whether they are computed with a split or added later.
 
 **BPM**: pure numpy, no extra dependency, about a second per song. Spectral flux over mel bands
 → autocorrelation in 8 s windows → a metrical comb that scores each candidate tempo at 1, 2 and
@@ -251,7 +272,7 @@ input (wav/mp3/…) ──► ffmpeg or libsndfile ──► 44.1 kHz stereo flo
 
 Taken from StemKit: the engine combination (RoFormer for vocals + htdemucs for the rest), the
 Mel-Band RoFormer model code patched for Apple Silicon, its chunked inference loop, the MPS→CPU
-fallback, freeing memory between phases, key detection and the JSON event protocol.
+fallback, freeing memory between phases and the JSON event protocol.
 
 What changes:
 
@@ -264,6 +285,7 @@ What changes:
 | Normalization | unstandardized mix | the same mean/std standardization as Demucs' official `Separator` |
 | Models | one Python process per song | models resident for the whole batch |
 | Instrumental | sum of stems in the player | `mix − vocals`: nulls exactly, a single pass with `-r` |
+| Key | Krumhansl-Kessler over a log-magnitude chroma (stemcut's first port of it: 20.5% exact on GTZAN) | tuning + whitening + NNLS note salience, two averaged profiles: 56.3% exact |
 | Extras | player, pitch shift, export | output presets, custom sums, `no_<stem>`, Camelot, BPM, skip of finished songs, manifest |
 
 ## Development
@@ -275,6 +297,7 @@ STEMCUT_TEST_MODELS=1 pytest tests/test_models.py    # end to end with the real 
 ruff check . && ruff format --check .
 python scripts/benchmark.py MUSDB_DIR --roformer     # SDR against reference stems
 python scripts/bpm_benchmark.py GTZAN/genres gtzan_bind.parquet --librosa   # BPM accuracy
+python scripts/key_benchmark.py GTZAN/genres gtzan_bind.parquet             # key accuracy
 ```
 
 ```
@@ -284,11 +307,11 @@ src/stemcut/
   plan.py         presets and outputs (stem / mix − stem / sum)
   audio.py        decoding (ffmpeg | libsndfile), atomic wav/flac/mp3 writes
   engines/        demucs_engine.py · roformer_engine.py
-  key.py          Krumhansl-Kessler key + Camelot
+  key.py          key: tuning, whitening, NNLS note salience, key profiles + Camelot
   tempo.py        BPM: spectral flux, autocorrelation, metrical comb, period fit
   report.py       human output (progress bars) and JSON events
   vendor/         patched Mel-Band RoFormer (MIT, see THIRD_PARTY_NOTICES.md)
-scripts/benchmark.py · scripts/bpm_benchmark.py
+scripts/benchmark.py · scripts/bpm_benchmark.py · scripts/key_benchmark.py
 ```
 
 ## Notes

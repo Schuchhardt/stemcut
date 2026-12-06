@@ -5,6 +5,7 @@ import pytest
 import soundfile as sf
 
 from stemcut.errors import StemcutError
+from stemcut.key import VERSION as KEY_VERSION
 from stemcut.pipeline import Options, Separator, song_names
 from stemcut.report import Reporter
 
@@ -260,6 +261,23 @@ def test_manifest_from_before_bpm_is_still_valid(tmp_path, song, fake_engines, m
     _, skipped, _ = run(Options(out_dir=tmp_path), song)
     _, added, _ = run(Options(out_dir=tmp_path, detect_bpm=True), song)
     assert skipped is None and added["split"] is False and fake_engines["demucs"].calls == 1
+
+
+def test_key_from_an_older_detector_is_read_again(tmp_path, song, fake_engines):
+    run(Options(out_dir=tmp_path, detect_key=True), song)
+    path = tmp_path / "My Song" / "stemcut.json"
+    old = manifest_of(tmp_path)
+    assert old["settings"]["key_version"] == KEY_VERSION
+    del old["settings"]["key_version"]  # as written before the detector was versioned
+    old["key"] = {"name": "stale"}
+    path.write_text(json.dumps(old))
+    _, plain, _ = run(Options(out_dir=tmp_path), song)
+    assert plain is None  # no key asked for: nothing to do
+    _, again, _ = run(Options(out_dir=tmp_path, detect_key=True), song)
+    assert again["split"] is False and again["key"]["camelot"] and fake_engines["demucs"].calls == 1
+    assert manifest_of(tmp_path)["settings"]["key_version"] == KEY_VERSION
+    _, done, _ = run(Options(out_dir=tmp_path, detect_key=True), song)
+    assert done is None
 
 
 def test_summary_counts_analysis_only_songs(tmp_path, song, fake_engines, monkeypatch):

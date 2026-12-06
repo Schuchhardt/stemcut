@@ -20,6 +20,7 @@ from . import __version__, audio
 from .device import device_label, resolve_device
 from .engines import DEFAULT_MODEL, DEMUCS_MODELS, ROFORMER
 from .errors import StemcutError, friendly_message
+from .key import VERSION as KEY_VERSION
 from .key import detect_key
 from .plan import Output, build_outputs, required_stems
 from .report import Reporter
@@ -27,7 +28,7 @@ from .tempo import check_bpm_range, detect_tempo
 
 MANIFEST = "stemcut.json"
 EXTENSIONS = {"wav": ".wav", "flac": ".flac", "mp3": ".mp3"}
-ANALYSIS_SETTINGS = ("detect_key", "detect_bpm", "bpm_range")
+ANALYSIS_SETTINGS = ("detect_key", "key_version", "detect_bpm", "bpm_range")
 
 
 @dataclass
@@ -81,6 +82,7 @@ class Options:
     def analysis_settings(self) -> dict:
         return {
             "detect_key": self.detect_key,
+            "key_version": KEY_VERSION if self.detect_key else None,
             "detect_bpm": self.detect_bpm,
             "bpm_range": list(self.bpm_range) if self.detect_bpm and self.bpm_range else None,
         }
@@ -131,7 +133,8 @@ def plan_song(opts: Options, files: dict[str, Path], manifest: Path) -> Plan:
 
 def _analysis_done(name: str, settings: dict, opts: Options) -> bool:
     if name == "key":
-        return bool(settings.get("detect_key"))
+        # a key from an older detector is read again (stems kept)
+        return bool(settings.get("detect_key")) and settings.get("key_version") == KEY_VERSION
     if not settings.get("detect_bpm"):
         return False
     # a plain --bpm takes the earlier reading, whatever range it used; an explicit
@@ -327,7 +330,7 @@ class Separator:
         settings = dict(data.get("settings") or {})
         new = self.opts.analysis_settings()
         if "key" in plan.todo:
-            settings["detect_key"] = True
+            settings["detect_key"], settings["key_version"] = True, KEY_VERSION
         if "bpm" in plan.todo:
             settings["detect_bpm"], settings["bpm_range"] = True, new["bpm_range"]
         data.update(found)
