@@ -113,3 +113,58 @@ def test_decode_reads_only_the_start(tmp_path, monkeypatch, ffmpeg):
     data = audio.decode(path, max_seconds=2)
     assert data.shape == (2, 2 * SR)
     assert np.allclose(data, audio.decode(path)[:, : 2 * SR], atol=1e-4)
+
+
+def test_write_tags_into_the_songs_and_only_them(library, fake_tempo, tmp_path, capsys):
+    mutagen = pytest.importorskip("mutagen")
+    stems = library / "stems" / "a" / "vocals.wav"
+    out_csv = tmp_path / "lib.csv"
+    args = ["analyze", str(library), "--write-tags", "--json", "-j", "1", "--csv", str(out_csv)]
+    assert cli.main(args) == cli.EXIT_OK
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert events[0]["tags"] == {"overwrite": False, "camelot": False}
+    done = [e for e in events if e["type"] == "done"]
+    assert all(e["tags"]["written"]["bpm"] == "87" and e["tags"]["written"]["key"] for e in done)
+    assert events[-1]["tags"] == {"updated": 2, "untouched": 0, "kept": 0, "failed": 0}
+    song = mutagen.File(library / "a.wav")
+    assert song.tags["TBPM"].text == ["87"] and song.tags["TKEY"].text == [done[0]["key"]["short"]]
+    assert mutagen.File(stems).tags is None  # stemcut's own output is not even read
+    rows = list(csv.DictReader(out_csv.open(encoding="utf-8")))
+    assert rows[0]["tags"].startswith("written key=") and rows[0]["tags"].endswith("bpm=87")
+
+    # again: nothing to do; with another BPM range the reading differs and is kept
+    cli.main(["analyze", str(library), "--write-tags", "--json", "-j", "1"])
+    assert json.loads(capsys.readouterr().out.splitlines()[-1])["tags"]["untouched"] == 2
+    assert cli.main(["analyze", str(library), "--bpm-range", "160-190", "--write-tags"]) == cli.EXIT_OK
+    err = capsys.readouterr().err
+    assert "Tags: 0 files updated, 2 left as they were" in err and "2 files kept a key or BPM" in err
+    assert mutagen.File(library / "a.wav").tags["TBPM"].text == ["87"]
+
+    # --camelot-tags and --overwrite-tags imply --write-tags
+    cli.main(["analyze", str(library / "a.wav"), "--overwrite-tags", "--camelot-tags", "-q"])
+    key = mutagen.File(library / "a.wav").tags["TKEY"].text[0]
+    assert key == done[0]["key"]["camelot"]
+
+
+def test_a_tag_failure_is_reported_and_fails_the_run(library, fake_tempo, monkeypatch, capsys):
+    pytest.importorskip("mutagen")
+    from stemcut import tags
+
+    def read_only(path, values, overwrite=False):
+        raise PermissionError(13, "Permission denied", str(path))
+
+    monkeypatch.setattr(tags, "write", read_only)
+    assert cli.main(["analyze", str(library / "a.wav"), "--write-tags", "-j", "1"]) == cli.EXIT_FAILED
+    captured = capsys.readouterr()
+    assert "87.0?BPM" in captured.out  # the analysis itself stands
+    assert "a.wav: tags not written: [Errno 13] Permission denied" in captured.err
+    assert "1 failed" in captured.err
+
+
+def test_write_tags_without_mutagen_is_a_usage_error(library, monkeypatch, capsys):
+    from stemcut import tags
+
+    monkeypatch.setattr(tags, "available", lambda: False)
+    with pytest.raises(SystemExit) as e:
+        cli.main(["analyze", str(library), "--write-tags"])
+    assert e.value.code == cli.EXIT_USAGE and "stemcut[tags]" in capsys.readouterr().err

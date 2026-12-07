@@ -124,15 +124,20 @@ def build_analyze_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=(
             "Detect the key (+ Camelot code) and the BPM of songs without splitting them:\n"
-            "about a second per song, nothing written next to your music."
+            "about a second per song. Nothing is written to your music unless you ask for\n"
+            "--write-tags."
         ),
         epilog=(
             "examples:\n"
             "  stemcut analyze ~/Music                        key and BPM of a whole library\n"
             "  stemcut analyze ~/Music --csv library.csv      ... also as a spreadsheet\n"
-            "  stemcut analyze ~/Music/dnb --bpm-range 160-190\n\n"
+            "  stemcut analyze ~/Music/dnb --bpm-range 160-190\n"
+            "  stemcut analyze ~/Music --write-tags           ... into the files' tags, for DJ software\n\n"
             "A ? after the BPM means a weak pulse (rubato, no drums): check it by ear.\n"
-            "Folders that hold stemcut's own output (a stemcut.json) are skipped."
+            "Folders that hold stemcut's own output (a stemcut.json) are skipped.\n\n"
+            "Tags: TKEY + TBPM (MP3, AIFF, WAV), INITIALKEY + BPM (FLAC, Ogg, Opus),\n"
+            "initialkey + tmpo (M4A). Only those change; a file is rewritten through a copy\n"
+            'that replaces it once it reads back right. Needs mutagen: pip install "stemcut[tags]".'
         ),
     )
     p.add_argument("inputs", nargs="+", metavar="INPUT", help="audio files or folders (searched recursively)")
@@ -144,6 +149,22 @@ def build_analyze_parser() -> argparse.ArgumentParser:
         help="only consider tempos in this range, e.g. 160-190 for drum & bass (implies --bpm)",
     )
     p.add_argument("--csv", metavar="FILE", help="also write the results to a CSV file, in input order")
+    p.add_argument(
+        "--write-tags",
+        action="store_true",
+        help="write the key and BPM into each file's tags, where Rekordbox, Serato and Traktor read "
+        "them; a key or BPM already there is kept",
+    )
+    p.add_argument(
+        "--overwrite-tags",
+        action="store_true",
+        help="also replace a key or BPM already in the tags (implies --write-tags)",
+    )
+    p.add_argument(
+        "--camelot-tags",
+        action="store_true",
+        help="write the key as its Camelot code (8A) instead of Am (implies --write-tags)",
+    )
     p.add_argument(
         "-j",
         "--jobs",
@@ -333,7 +354,15 @@ def cmd_analyze(argv: list[str]) -> int:
     from . import analysis
     from .errors import StemcutError, friendly_message
 
-    out = analysis.Output(todo, args.json, args.quiet, Path(args.csv).expanduser() if args.csv else None)
+    tagging = None
+    if args.write_tags or args.overwrite_tags or args.camelot_tags:
+        from .tags import MISSING, available
+
+        if not available():
+            parser.error(MISSING)
+        tagging = analysis.Tagging(overwrite=args.overwrite_tags, camelot=args.camelot_tags)
+    csv_path = Path(args.csv).expanduser() if args.csv else None
+    out = analysis.Output(todo, args.json, args.quiet, csv_path, tagging)
     try:
         inputs = collect_inputs(args.inputs, None)
     except StemcutError as e:
@@ -343,7 +372,7 @@ def cmd_analyze(argv: list[str]) -> int:
             print(f"stemcut: error: {e}", file=sys.stderr)
         return EXIT_USAGE
     try:
-        _, failed = analysis.run(inputs, todo, bpm_range, args.jobs, out)
+        _, failed = analysis.run(inputs, todo, bpm_range, args.jobs, out, tagging)
     except KeyboardInterrupt:
         return EXIT_INTERRUPTED
     except Exception as e:  # noqa: BLE001 - e.g. a worker killed for lack of memory
@@ -351,7 +380,7 @@ def cmd_analyze(argv: list[str]) -> int:
             raise
         print(f"stemcut: error: {friendly_message(e)}", file=sys.stderr)
         return EXIT_FAILED
-    return EXIT_FAILED if failed else EXIT_OK
+    return EXIT_FAILED if failed or out.tag_failures else EXIT_OK
 
 
 def cmd_models() -> int:

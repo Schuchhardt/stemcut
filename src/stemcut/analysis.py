@@ -6,6 +6,7 @@ during one gets the same key and tempo.
 
 from __future__ import annotations
 
+import collections
 import csv
 import json
 import multiprocessing
@@ -13,6 +14,7 @@ import os
 import sys
 import time
 from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -27,7 +29,7 @@ from .tempo import detect_tempo
 # the detectors read at most this much; a one-hour DJ mix is not decoded whole
 DECODE_SECONDS = max(KEY_SECONDS, TEMPO_SECONDS)
 LOW_TEMPO_CONFIDENCE = 0.2  # below it, GTZAN readings had the right pulse only 2/3 of the time
-CSV_FIELDS = ("file", "key", "camelot", "key_score", "bpm", "bpm_confidence", "error")
+CSV_FIELDS = ("file", "key", "camelot", "key_score", "bpm", "bpm_confidence", "error")  # + "tags"
 THREAD_VARS = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS")
 
 
@@ -43,12 +45,44 @@ def analyze(mix: np.ndarray, todo: frozenset[str], bpm_range: tuple[float, float
     return found
 
 
-def analyze_file(path: str, todo: tuple[str, ...], bpm_range: tuple[float, float] | None) -> dict:
-    """One song: {"input", "key"?, "tempo"?, "seconds"}. Runs in a worker process."""
+@dataclass(frozen=True)
+class Tagging:
+    """--write-tags: put the key and BPM found into the file's own tags."""
+
+    overwrite: bool = False  # also replace a key or BPM already there
+    camelot: bool = False  # the key as 8A instead of Am
+
+
+def tag_values(found: dict, camelot: bool) -> dict[str, str]:
+    from .tags import bpm_text
+
+    values = {}
+    if found.get("key"):
+        values["key"] = found["key"]["camelot" if camelot else "short"]
+    if found.get("tempo"):
+        values["bpm"] = bpm_text(found["tempo"]["bpm"])
+    return values
+
+
+def analyze_file(
+    path: str,
+    todo: tuple[str, ...],
+    bpm_range: tuple[float, float] | None,
+    tagging: Tagging | None = None,
+) -> dict:
+    """One song: {"input", "key"?, "tempo"?, "tags"?, "seconds"}. Runs in a worker process."""
     started = time.monotonic()
     mix = audio.decode(Path(path), max_seconds=DECODE_SECONDS)
     found = analyze(mix, frozenset(todo), bpm_range)
-    return {"input": path, **found, "seconds": round(time.monotonic() - started, 2)}
+    result = {"input": path, **found}
+    if tagging is not None:
+        from . import tags
+
+        try:
+            result["tags"] = tags.write(Path(path), tag_values(found, tagging.camelot), tagging.overwrite)
+        except Exception as e:  # noqa: BLE001 - the analysis stands; the tag error goes with it
+            result["tags"] = {"error": friendly_message(e)}
+    return result | {"seconds": round(time.monotonic() - started, 2)}
 
 
 # --------------------------------------------------------------------------- output
@@ -57,23 +91,49 @@ def analyze_file(path: str, todo: tuple[str, ...], bpm_range: tuple[float, float
 class Output:
     """Human lines or JSON events on stdout, plus an optional CSV in input order."""
 
-    def __init__(self, todo: frozenset[str], json_mode: bool, quiet: bool, csv_path: Path | None):
+    def __init__(
+        self,
+        todo: frozenset[str],
+        json_mode: bool,
+        quiet: bool,
+        csv_path: Path | None,
+        tagging: Tagging | None = None,
+    ):
         self.todo, self.json, self.quiet, self.csv_path = todo, json_mode, quiet, csv_path
+        self.tagging = tagging
         self.rows: dict[str, dict] = {}
+        self.tag_counts: collections.Counter[str] = collections.Counter()
+
+    @property
+    def tag_failures(self) -> int:
+        return self.tag_counts["failed"]
 
     def emit(self, **event) -> None:
         print(json.dumps(event, ensure_ascii=False), flush=True)
 
     def start(self, files: int, jobs: int) -> None:
         if self.json:
-            self.emit(type="start", files=files, analyses=sorted(self.todo), jobs=jobs)
+            extra = {}
+            if self.tagging:
+                extra["tags"] = {"overwrite": self.tagging.overwrite, "camelot": self.tagging.camelot}
+            self.emit(type="start", files=files, analyses=sorted(self.todo), jobs=jobs, **extra)
 
     def done(self, result: dict) -> None:
         self.rows[result["input"]] = result
+        tags = result.get("tags")
+        if tags is not None:
+            if "error" in tags:
+                self.tag_counts["failed"] += 1
+            else:
+                self.tag_counts["updated" if tags["written"] else "untouched"] += 1
+                self.tag_counts["kept"] += bool(tags["kept"])
         if self.json:
             self.emit(type="done", **result)
-        elif not self.quiet:
+            return
+        if not self.quiet:
             print(self.line(result), flush=True)
+        if tags is not None and "error" in tags:
+            print(f"✗ {Path(result['input']).name}: tags not written: {tags['error']}", file=sys.stderr)
 
     def error(self, path: str, message: str) -> None:
         self.rows[path] = {"input": path, "error": message}
@@ -98,8 +158,11 @@ class Output:
 
     def summary(self, ok: int, failed: int, seconds: float, interrupted: bool = False) -> None:
         if self.json:
-            self.emit(type="summary", ok=ok, failed=failed, seconds=round(seconds, 1))
-        elif not self.quiet or failed:
+            extra = {}
+            if self.tagging:
+                extra["tags"] = {k: self.tag_counts[k] for k in ("updated", "untouched", "kept", "failed")}
+            self.emit(type="summary", ok=ok, failed=failed, seconds=round(seconds, 1), **extra)
+        elif not self.quiet or failed or self.tag_failures:
             from .report import fmt_seconds
 
             text = f"\nAnalyzed {ok} song{'s' if ok != 1 else ''} in {fmt_seconds(seconds)}"
@@ -115,31 +178,66 @@ class Output:
                 )
             ):
                 print("? = weak pulse: check that BPM by ear", file=sys.stderr)
+            if self.tagging:
+                print(self.tag_summary(), file=sys.stderr)
+
+    def tag_summary(self) -> str:
+        c = self.tag_counts
+        parts = [f"{c['updated']} file{'s' if c['updated'] != 1 else ''} updated"]
+        if c["untouched"]:
+            parts.append(f"{c['untouched']} left as {'they were' if c['untouched'] != 1 else 'it was'}")
+        if c["failed"]:
+            parts.append(f"{c['failed']} failed")
+        text = "Tags: " + ", ".join(parts)
+        if c["kept"]:
+            text += (
+                f"\n{c['kept']} file{'s' if c['kept'] != 1 else ''} kept a key or BPM of their own"
+                " (--overwrite-tags replaces it)"
+            )
+        return text
+
+    @staticmethod
+    def tag_cell(tags: dict | None) -> str:
+        """The CSV's tags column: 'written key=Am bpm=128; kept bpm=127'."""
+        if tags is None:
+            return ""
+        if "error" in tags:
+            return f"error: {tags['error']}"
+        cells = [
+            f"{label} " + " ".join(f"{k}={v}" for k, v in tags[label].items())
+            for label in ("written", "kept")
+            if tags[label]
+        ]
+        return "; ".join(cells) or "up to date"
 
     def write_csv(self, order: list[str]) -> None:
         if self.csv_path is None:
             return
         self.csv_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.csv_path.with_name(f".{self.csv_path.name}.part")
+        fields = list(CSV_FIELDS)
+        if self.tagging:
+            fields.insert(-1, "tags")
         with tmp.open("w", newline="", encoding="utf-8") as f:
-            w = csv.DictWriter(f, CSV_FIELDS)
+            w = csv.DictWriter(f, fields)
             w.writeheader()
             for path in order:
                 r = self.rows.get(path)
                 if r is None:
                     continue
                 key, tempo = r.get("key") or {}, r.get("tempo") or {}
-                w.writerow(
-                    {
-                        "file": path,
-                        "key": key.get("short", ""),
-                        "camelot": key.get("camelot", ""),
-                        "key_score": key.get("score", ""),
-                        "bpm": tempo.get("bpm", ""),
-                        "bpm_confidence": tempo.get("confidence", ""),
-                        "error": r.get("error", ""),
-                    }
-                )
+                row = {
+                    "file": path,
+                    "key": key.get("short", ""),
+                    "camelot": key.get("camelot", ""),
+                    "key_score": key.get("score", ""),
+                    "bpm": tempo.get("bpm", ""),
+                    "bpm_confidence": tempo.get("confidence", ""),
+                    "error": r.get("error", ""),
+                }
+                if self.tagging:
+                    row["tags"] = self.tag_cell(r.get("tags"))
+                w.writerow(row)
         os.replace(tmp, self.csv_path)
 
 
@@ -152,8 +250,9 @@ def run(
     bpm_range: tuple[float, float] | None,
     jobs: int,
     out: Output,
+    tagging: Tagging | None = None,
 ) -> tuple[int, int]:
-    """Analyze every input, `jobs` at a time. Returns (ok, failed)."""
+    """Analyze every input, `jobs` at a time (and tag it, with `tagging`). Returns (ok, failed)."""
     paths = [str(p) for p in inputs]
     jobs = max(1, min(jobs, len(paths)))
     out.start(len(paths), jobs)
@@ -174,7 +273,7 @@ def run(
         if jobs == 1:
             for path in paths:
                 try:
-                    result = analyze_file(path, tuple(sorted(todo)), bpm_range)
+                    result = analyze_file(path, tuple(sorted(todo)), bpm_range, tagging)
                 except KeyboardInterrupt:
                     raise
                 except Exception as e:  # noqa: BLE001 - one bad file must not stop the batch
@@ -182,7 +281,7 @@ def run(
                 else:
                     collect(path, result, None)
         else:
-            _run_pool(paths, todo, bpm_range, jobs, collect)
+            _run_pool(paths, todo, bpm_range, jobs, collect, tagging)
     except KeyboardInterrupt:
         interrupted = True
         raise
@@ -192,14 +291,14 @@ def run(
     return ok, failed
 
 
-def _run_pool(paths, todo, bpm_range, jobs, collect) -> None:
+def _run_pool(paths, todo, bpm_range, jobs, collect, tagging=None) -> None:
     # one BLAS thread per worker: the workers already use every core. The pool starts
     # workers on demand, so the variables stay set while it lives ("spawn" re-imports
     # numpy in each worker, on every platform alike)
     saved = {v: os.environ.get(v) for v in THREAD_VARS}
     os.environ.update({v: "1" for v in THREAD_VARS})
     pool = ProcessPoolExecutor(max_workers=jobs, mp_context=multiprocessing.get_context("spawn"))
-    args = (tuple(sorted(todo)), bpm_range)
+    args = (tuple(sorted(todo)), bpm_range, tagging)
     pending: dict[Future, str] = {}
     queue = iter(paths)
     try:

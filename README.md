@@ -19,8 +19,8 @@ and BPM. Everything runs on your machine: no accounts, no API keys, no uploads.
 - **Made for batches.** Models load once per run, songs already split are skipped on rerun (or
   only analyzed, if you add `--key` or `--bpm` later), and a broken file is reported without
   stopping the batch.
-- **Key and BPM of a whole library** with `stemcut analyze`, no stems needed: a line per song or
-  a CSV, several songs at a time.
+- **Key and BPM of a whole library** with `stemcut analyze`, no stems needed: a line per song,
+  a CSV, or straight into the files' tags (TKEY/TBPM) for Rekordbox, Serato or Traktor.
 - **For DJs and producers.** Presets for karaoke, acapellas, two-stem DJ sets and drumless
   practice tracks; custom mixes like `rhythm=drums+bass`; key with Camelot code; BPM precise to
   a tenth on electronic music.
@@ -53,6 +53,14 @@ pipx install git+https://github.com/Schuchhardt/stemcut
 | Apple Silicon Mac | nothing: it uses MPS (the Apple GPU) |
 | Linux / Windows with NVIDIA | nothing on Linux (the PyPI `torch` ships CUDA); on Windows install the CUDA build from [pytorch.org](https://pytorch.org/get-started/locally/) |
 | CPU only (Linux) | optional, saves ~2.5 GB: `uv pip install torch --index-url https://download.pytorch.org/whl/cpu` before installing stemcut |
+
+**Tags** (optional): writing the key and BPM into your files (`stemcut analyze --write-tags`)
+needs [mutagen](https://github.com/quodlibet/mutagen), an optional extra because it is
+GPL-2.0-or-later:
+
+```bash
+uv tool install "stemcut[tags] @ git+https://github.com/Schuchhardt/stemcut"
+```
 
 **ffmpeg** is optional: without it stemcut still reads WAV, FLAC, OGG, AIFF and MP3 (through
 libsndfile). With ffmpeg on the `PATH` it also reads M4A/AAC, Opus and video files, and resamples
@@ -91,8 +99,9 @@ the end).
 
 ### Key and BPM only: `stemcut analyze`
 
-No stems, nothing written next to your music: the key and BPM of a file, a folder or a whole
-library, several songs at a time (604 two-minute previews took 2 min 12 s on 4 CPU cores).
+No stems, and nothing written to your music unless you ask for tags: the key and BPM of a file,
+a folder or a whole library, several songs at a time (604 two-minute previews took 2 min 12 s on
+4 CPU cores).
 
 ```bash
 stemcut analyze ~/Music                       # key (Camelot + name) and BPM, one line per song
@@ -110,8 +119,37 @@ A `?` after the BPM marks a weak pulse (confidence below 0.2): check that one by
 stemcut's own output (with a `stemcut.json`) are skipped, only the first 10 minutes of a file are
 read (enough for both detectors, and a one-hour DJ mix is not decoded whole), and `-j N` sets
 how many songs run in parallel (default: 4, or fewer cores). The CSV has `file, key, camelot,
-key_score, bpm, bpm_confidence, error`; `--json` streams `start`, a `done` (`input`, `key`,
-`tempo`, `seconds`) or `error` per song, and `summary`.
+key_score, bpm, bpm_confidence, error` (and `tags`); `--json` streams `start`, a `done` (`input`,
+`key`, `tempo`, `tags`, `seconds`) or `error` per song, and `summary` (with the tag counts).
+
+#### Into the files' tags: `--write-tags`
+
+```bash
+stemcut analyze ~/Music --write-tags                  # fill in the key and BPM where missing
+stemcut analyze ~/Music --overwrite-tags              # ... and replace the ones already there
+stemcut analyze ~/Music --write-tags --camelot-tags   # the key as 8A instead of Am
+```
+
+The key and BPM go where DJ software looks for them: `TKEY` and `TBPM` (ID3: MP3, AIFF, WAV),
+`INITIALKEY` and `BPM` (Vorbis comments: FLAC, Ogg, Opus), `initialkey` and `tmpo` (M4A). The key
+is written as `Am`, `F#` or `Ebm`, the ID3 notation, or as `8A` with `--camelot-tags`; the BPM as
+`128` or `126.5` (M4A only holds a whole BPM). Most DJ apps read them when a track is imported;
+for tracks already in the library, reload the tags (Rekordbox: *Reload Tag*; Serato: *Rescan ID3
+Tags*). An app that analyzes the track itself may show its own reading instead.
+
+This writes into your music, so it is careful:
+
+- **Only those two tags change.** Title, artwork, cue points and beatgrids kept in tags
+  (Serato's), every other frame and the ID3 version stay as they were (a file with no tag gets
+  ID3 2.3, which every DJ app and OS reads).
+- **A key or BPM already there is kept** (Beatport's, Mixed In Key's...): the summary counts
+  those files, and `--overwrite-tags` replaces them. The same key in another notation (`8A` for
+  `Am`) does not count as different.
+- **Through a copy.** A file with nothing to change is not touched. Otherwise the change is made
+  on a copy next to it, which replaces it only once it reads back with the new values and the
+  same audio length: interrupted or failed, the original is as it was.
+- A file that cannot be tagged is reported with the reason and makes the exit code 1; its key
+  and BPM are still printed.
 
 ### Presets (`-p`)
 
@@ -377,6 +415,7 @@ src/stemcut/
   engines/        demucs_engine.py · roformer_engine.py
   key.py          key: tuning, whitening, NNLS note salience, key profiles + Camelot
   tempo.py        BPM: spectral flux, autocorrelation, metrical comb + subdivision, period fit
+  tags.py         key/BPM into ID3, Vorbis and MP4 tags, through a verified copy
   report.py       human output (progress bars) and JSON events
   vendor/         patched Mel-Band RoFormer (MIT, see THIRD_PARTY_NOTICES.md)
 scripts/benchmark.py · scripts/bpm_benchmark.py · scripts/key_benchmark.py ·
@@ -390,3 +429,4 @@ scripts/giantsteps_benchmark.py
 - Splitting copyrighted music for personal use or practice is one thing; publishing the stems is
   another: check the rights before you distribute them.
 - MIT license. Third-party code and weights: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+  The optional `tags` extra installs mutagen, which is GPL-2.0-or-later.
