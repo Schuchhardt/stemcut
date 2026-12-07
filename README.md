@@ -168,20 +168,32 @@ explained as a sum of notes with their harmonics, so the 3rd harmonic of a C is 
 a G → the summed chroma is matched against the average of the Krumhansl-Kessler and Temperley
 key profiles.
 
-Measured on GTZAN (837 clips with a key annotation from GTZAN-Bind) with
-[`scripts/key_benchmark.py`](scripts/key_benchmark.py):
+Measured on two datasets. GTZAN (837 clips of 10 genres with a key annotation from GTZAN-Bind,
+[`scripts/key_benchmark.py`](scripts/key_benchmark.py)) is where the method was tuned, checked
+on its even and odd halves. GiantSteps Key (604 two-minute Beatport previews of electronic dance
+music, 85% in minor keys, [`scripts/giantsteps_benchmark.py`](scripts/giantsteps_benchmark.py))
+was measured once afterwards, as an independent test:
 
 | | Exact | MIREX score | Off by a fifth (up / down) | Relative | Parallel |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| stemcut | **56.3%** | **0.642** | 3.0% / 5.6% | 4.9% | 10.8% |
-| a plain chroma (earlier stemcut) | 20.5% | 0.358 | 18.4% / 2.7% | 10.3% | 8.1% |
+| GTZAN: stemcut | **56.3%** | **0.642** | 3.0% / 5.6% | 4.9% | 10.8% |
+| GTZAN: a plain chroma (earlier stemcut) | 20.5% | 0.358 | 18.4% / 2.7% | 10.3% | 8.1% |
+| GiantSteps: stemcut | **52.6%** | **0.620** | 4.3% / 7.3% | 7.3% | 6.8% |
+| GiantSteps: a plain chroma (earlier stemcut) | 20.7% | 0.342 | 16.1% / 2.2% | 7.8% | 10.1% |
 
 The plain chroma (log magnitude of every FFT bin, Krumhansl-Kessler alone) counted harmonics
 and noise like notes, and read the key a fifth up nearly as often as it got it right. By genre
 the exact rate now goes from 89% (country), 71% (reggae) and 67% (rock) down to 26% (hip-hop)
 and 25% (blues): dominant-seventh harmony, sparse loops and major/minor ambiguity are the hard
-cases, and the most common miss left is the parallel mode (C major for C minor). Modulating or
-atonal music still gets *a* key: treat it as a hint, more so on those genres.
+cases, and the most common miss left is the parallel mode (C major for C minor). On GiantSteps
+it goes from 63% (electro house) and 56% (techno) down to 43% (trance) and 40% (drum & bass),
+and 22% of the readings are not even a related key: one-chord loops and riffs often do not state
+a key clearly, and detectors tuned on dance music do better there. Modulating or atonal music
+still gets *a* key: treat it as a hint, more so on those genres.
+
+The key `score` (how well the chroma matches the key profile) is not a confidence, unlike the
+BPM's: on GiantSteps the quarter of readings with the lowest scores was right 43% of the time
+and the other three 54-60%, so it does not single out the wrong ones; do not filter on it.
 
 The key and the BPM are read from the mix (removing the separated drums made no real
 difference: 20.9% vs 19.8% exact on 86 clips with the plain chroma), so they come out the same
@@ -324,12 +336,15 @@ ruff check . && ruff format --check .
 python scripts/benchmark.py MUSDB_DIR --roformer     # SDR against reference stems
 python scripts/bpm_benchmark.py GTZAN/genres gtzan_bind.parquet --librosa   # BPM accuracy
 python scripts/key_benchmark.py GTZAN/genres gtzan_bind.parquet             # key accuracy
+python scripts/giantsteps_benchmark.py key giantsteps-key-dataset            # key, electronic
+python scripts/giantsteps_benchmark.py tempo giantsteps-tempo-dataset        # BPM, electronic
 ```
 
 ```
 src/stemcut/
-  cli.py          arguments, subcommands (models, doctor, download), exit codes
+  cli.py          arguments, subcommands (analyze, models, doctor, download), exit codes
   pipeline.py     per-file orchestration, skip, clipping, manifest
+  analysis.py     key + BPM of the mix; `stemcut analyze` (parallel workers, CSV)
   plan.py         presets and outputs (stem / mix − stem / sum)
   audio.py        decoding (ffmpeg | libsndfile), atomic wav/flac/mp3 writes
   engines/        demucs_engine.py · roformer_engine.py
@@ -337,7 +352,8 @@ src/stemcut/
   tempo.py        BPM: spectral flux, autocorrelation, metrical comb, period fit
   report.py       human output (progress bars) and JSON events
   vendor/         patched Mel-Band RoFormer (MIT, see THIRD_PARTY_NOTICES.md)
-scripts/benchmark.py · scripts/bpm_benchmark.py · scripts/key_benchmark.py
+scripts/benchmark.py · scripts/bpm_benchmark.py · scripts/key_benchmark.py ·
+scripts/giantsteps_benchmark.py
 ```
 
 ## Notes
