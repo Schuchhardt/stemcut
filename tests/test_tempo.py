@@ -25,15 +25,15 @@ def hat():
     return 0.2 * np.diff(noise(0.04, 90, 2), prepend=0.0)
 
 
-def groove(bpm, bars, hits, jitter_ms=0.0, seed=0):
-    """`hits`: (sound, sixteenth-note positions in a 4/4 bar)."""
+def groove(bpm, bars, hits, jitter_ms=0.0, seed=0, loop=16):
+    """`hits`: (sound, sixteenth-note positions in a loop of `loop` sixteenths, 16 = a 4/4 bar)."""
     rng = np.random.default_rng(seed)
     step = 60.0 / bpm / 4
     out = np.zeros(int((bars * 16 * step + 0.5) * SR))
     for sound, positions in hits:
-        for bar in range(bars):
+        for rep in range(bars * 16 // loop):
             for pos in positions:
-                at = (bar * 16 + pos) * step + rng.normal(0.0, jitter_ms / 1000.0)
+                at = (rep * loop + pos) * step + rng.normal(0.0, jitter_ms / 1000.0)
                 i = max(0, int(at * SR))
                 j = min(out.size, i + sound.size)
                 out[i:j] += sound[: j - i]
@@ -52,6 +52,15 @@ def drum_and_bass(bpm, bars=32):
     return groove(bpm, bars, [(kick(), (0, 10)), (snare(), (4, 12)), (hat(), range(0, 16, 2))])
 
 
+def dotted_kick(bpm, with_snare, bars=33):
+    """A kick every beat and a half, across the bar line, over eighth-note hats (and a
+    snare on 2 and 4): a 3-bar loop where the kick alone pulses at 2/3 of the tempo."""
+    hits = [(kick(), range(0, 48, 6)), (hat(), range(0, 48, 2))]
+    if with_snare:
+        hits.append((snare(), range(4, 48, 8)))
+    return groove(bpm, bars, hits, loop=48)
+
+
 @pytest.mark.parametrize("bpm", [122.0, 126.5, 128.0, 140.0])
 def test_quantized_tempo_is_precise(bpm):
     found = detect_tempo(house(bpm), SR)
@@ -68,6 +77,15 @@ def test_humanized_timing_and_stereo_input():
 def test_range_settles_half_time_ambiguity():
     found = detect_tempo(drum_and_bass(174.0), SR, bpm_range=(160.0, 190.0))
     assert found.bpm == pytest.approx(174.0, abs=0.2)
+
+
+@pytest.mark.parametrize("bpm", [170.0, 174.0])
+@pytest.mark.parametrize("with_snare", [False, True])
+def test_dotted_kick_is_not_the_beat(bpm, with_snare):
+    # the detector used to take the kick for the beat here (113.3 for 170, 116 for 174),
+    # as it did on 40% of GiantSteps drum & bass; the beat or half of it are both fine
+    found = detect_tempo(dotted_kick(bpm, with_snare), SR)
+    assert any(found.bpm == pytest.approx(bpm * f, abs=0.2) for f in (1.0, 0.5)), found
 
 
 def test_steady_groove_is_more_confident_than_noise():

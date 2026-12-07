@@ -83,10 +83,10 @@ Running the same command again **skips** songs already split with the same setti
 a batch gets interrupted); `--force` redoes them. Adding `--key`, `--bpm` or another `--bpm-range`
 to a folder you already split **does not separate it again**: the stems are kept and only the
 analysis runs, about a second per song, and it is added to `stemcut.json`. Analyses add up
-(`--key` today, `--bpm` tomorrow: the manifest keeps both), and a key found by an older version
-of the detector is read again on the next `--key`. Changing anything that shapes the
-audio (model, `--roformer`, outputs, format, `--shifts`, ...) or a missing stem file redoes the
-song. A broken file does not stop the batch: it is reported and the run goes on (exit code 1 at
+(`--key` today, `--bpm` tomorrow: the manifest keeps both), and a key or BPM found by an older
+version of its detector is read again on the next `--key` or `--bpm`. Changing anything that
+shapes the audio (model, `--roformer`, outputs, format, `--shifts`, ...) or a missing stem file
+redoes the song. A broken file does not stop the batch: it is reported and the run goes on (exit code 1 at
 the end).
 
 ### Key and BPM only: `stemcut analyze`
@@ -201,17 +201,24 @@ whether they are computed with a split or added later.
 
 **BPM**: pure numpy, no extra dependency, about a second per song. Spectral flux over mel bands
 → autocorrelation in 8 s windows → a metrical comb that scores each candidate tempo at 1, 2 and
-4 beats, weighed by a prior around 120 BPM → the beat period fitted over the whole track.
+4 beats, with the beat divided in two and not in three, weighed by a prior around 120 BPM → the
+beat period fitted over the whole track.
 
 - **Precise.** Quantized music (house, techno, most electronic music) lands within 0.1 BPM —
-  126.5 reads 126.5 — instead of on the 2-3 BPM steps of a plain autocorrelation.
+  126.5 reads 126.5 — instead of on the 2-3 BPM steps of a plain autocorrelation. On
+  GiantSteps, 81% of the readings at the right tempo are within 0.1 BPM of Beatport's BPM, and
+  in 70% of the rest the corrected annotations change Beatport's BPM too, to a value stemcut
+  is closer to.
 - **`confidence`** (0-1) says how clearly the track pulses at that tempo, and it is a useful
   flag: on GTZAN, readings at 0.4 or above have the right pulse 98-100% of the time; below 0.2
-  (rubato, no drums, a changing tempo) only 67%, so check those by ear.
+  (rubato, no drums, a changing tempo) only 68%, so check those by ear.
 - **Half or double time** is the typical miss: drum & bass at 174 can read 87 because its snare
   lands every other beat, and swung hip-hop at 88 can read 176. The audio alone cannot settle
   it — it is a genre convention — so `--bpm-range` limits the search, like Rekordbox's BPM
   range: `160-190` for drum & bass, `70-110` for hip-hop, `115-135` for house.
+- **A dotted rhythm is not the beat.** A kick every beat and a half (drum & bass, dubstep) used
+  to read as 2/3 of the tempo, 116 for 174: the comb now wants the beat to split in two, not in
+  three. Music in 6/8 or 12/8 is the case where that is the wrong assumption.
 - One BPM per song: a track that changes tempo gets its dominant one.
 
 Measured on GTZAN (999 clips of 30 s, 10 genres, hand-annotated tempo from GTZAN-Rhythm) with
@@ -219,12 +226,32 @@ Measured on GTZAN (999 clips of 30 s, 10 genres, hand-annotated tempo from GTZAN
 
 | | Accuracy1 | Accuracy2 |
 | --- | ---: | ---: |
-| stemcut | **70.7%** | **91.9%** |
+| stemcut | **71.8%** | **92.6%** |
 | librosa 1.0 `feature.tempo` | 65.9% | 84.0% |
 
 Accuracy1: within 4% of the annotated tempo. Accuracy2: the same, also accepting ×2, ×3, ×½
 and ×⅓ (the right pulse at another metrical level). stemcut scores higher than librosa on
-Accuracy2 in 9 of the 10 genres (disco ties at 99%) and on Accuracy1 in 9 (disco: 94% vs 95%).
+Accuracy2 in 9 of the 10 genres (disco ties at 99%) and on Accuracy1 in 8 (disco: 94% vs 95%,
+reggae: 73% vs 75%).
+
+On electronic dance music: GiantSteps Tempo (664 two-minute Beatport previews), against the
+original annotations (Beatport's BPM, Knees et al. 2015) and the corrected v2 (Schreiber &
+Müller 2018), with [`scripts/giantsteps_benchmark.py`](scripts/giantsteps_benchmark.py):
+
+| Accuracy1 / Accuracy2 | v1 | v2 |
+| --- | ---: | ---: |
+| stemcut | **69.1% / 87.0%** | **78.8% / 94.4%** |
+| stemcut before the dotted-rhythm fix | 58.0% / 71.7% | 66.9% / 78.5% |
+| librosa 1.0 `feature.tempo` | 33.6% / 41.9% | 40.8% / 47.4% |
+
+Before the fix, 13% of the tracks (40% of the drum & bass) read at 2/3 of the tempo; now 1.8%.
+Its two weights were chosen on the even-numbered half of GiantSteps and on GTZAN; on the other
+half, Accuracy2 (v2) went from 78.6% to 94.7%. librosa falls in the same trap more often (28%
+of the tracks at 2/3), which explains much of its gap here. What is left for stemcut is mostly
+half or double time: drum & bass reads 87 on 42% of the tracks, and with `--bpm-range 160-190`
+its Accuracy1 goes from 52% to 85% (v2). The confidence flags less on this music: tracks below
+0.2 are rare (3%), and the lowest quarter of the readings is right 89% of the time, against
+95-98% for the others.
 
 Reading the tempo from the separated drums did not help: on 100 of those clips (`--drums 10`)
 the drums scored 70% / 91% and the clearer of mix and drums 71% / 94%, against 71% / 93% for the
@@ -349,7 +376,7 @@ src/stemcut/
   audio.py        decoding (ffmpeg | libsndfile), atomic wav/flac/mp3 writes
   engines/        demucs_engine.py · roformer_engine.py
   key.py          key: tuning, whitening, NNLS note salience, key profiles + Camelot
-  tempo.py        BPM: spectral flux, autocorrelation, metrical comb, period fit
+  tempo.py        BPM: spectral flux, autocorrelation, metrical comb + subdivision, period fit
   report.py       human output (progress bars) and JSON events
   vendor/         patched Mel-Band RoFormer (MIT, see THIRD_PARTY_NOTICES.md)
 scripts/benchmark.py · scripts/bpm_benchmark.py · scripts/key_benchmark.py ·

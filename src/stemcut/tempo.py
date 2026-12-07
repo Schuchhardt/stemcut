@@ -3,8 +3,9 @@
 1. Onset strength: positive spectral flux of log mel-band energies, 100 frames/s.
 2. Salience: autocorrelation of that envelope in overlapping windows, each one
    normalized (a loud chorus does not outvote the verse), averaged, then read as
-   a comb over 1, 2 and 4 beats. A log-normal prior around 120 BPM settles what
-   is left of the half/double-time ambiguity.
+   a comb over 1, 2 and 4 beats, with the beat divided in two and not in three
+   (so a dotted kick is not the beat). A log-normal prior around 120 BPM settles
+   what is left of the half/double-time ambiguity.
 3. Refinement: the beat period is fitted on the whole-track autocorrelation over
    many beats, so a quantized (electronic) track lands within ~0.1 BPM; one lag
    alone at 100 frames/s only tells 125.0 from 127.7 from 130.4.
@@ -16,6 +17,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+VERSION = 2  # recorded in stemcut.json: a BPM from an older detector is read again
 FPS = 100.0  # onset envelope frame rate
 MAX_SECONDS = 600
 N_BANDS = 40
@@ -27,6 +29,8 @@ MIN_BPM, MAX_BPM = 40.0, 240.0  # default search range
 RANGE_LIMITS = (20.0, 400.0)  # what --bpm-range accepts
 PRIOR_BPM = 120.0
 PRIOR_OCTAVES = 1.0  # std of the log2-normal tempo prior
+HALF_BEAT_WEIGHT = 0.25  # see subdivision(): chosen on half of GiantSteps and on GTZAN
+THIRD_BEAT_WEIGHT = 0.3
 
 WINDOW_S = 8.0  # salience window
 WINDOW_HOP_S = 1.0
@@ -119,11 +123,22 @@ def _at(acf: np.ndarray, lags: np.ndarray) -> np.ndarray:
     return np.interp(lags, np.arange(acf.size), acf, right=0.0)
 
 
-def salience(acf: np.ndarray, fps: float, bpms: np.ndarray) -> np.ndarray:
+def metrical_comb(acf: np.ndarray, fps: float, bpms: np.ndarray) -> np.ndarray:
     """Periodicity at one beat, plus a half-weighted two beats and a quarter-weighted
     four: a beat that also lines up with the half-bar and the bar is a better beat."""
     period = 60.0 * fps / bpms
     return sum(w * _at(acf, k * period) for k, w in ((1, 1.0), (2, 0.5), (4, 0.25)))
+
+
+def subdivision(acf: np.ndarray, fps: float, bpms: np.ndarray) -> np.ndarray:
+    """A beat divides in two, not three: periodicity at half a beat (the eighth notes)
+    counts for it, and at a third of a beat against it. Without that, a dotted rhythm
+    wins: drum & bass at 174 has its kick every beat and a half, and read as 116 (2/3
+    of the tempo) on 40% of the GiantSteps drum & bass tracks."""
+    period = 60.0 * fps / bpms
+    halves = np.maximum(_at(acf, period / 2), 0.0)
+    thirds = np.maximum(_at(acf, period / 3), 0.0)
+    return HALF_BEAT_WEIGHT * halves - THIRD_BEAT_WEIGHT * thirds
 
 
 def prior(bpms: np.ndarray) -> np.ndarray:
@@ -189,9 +204,12 @@ def tempo_from_envelope(
     max_lag = 4 * int(np.ceil(60.0 * fps / lo)) + 2
     acf = windowed_acf(env, fps, max_lag)
     bpms = np.geomspace(lo, hi, 2000)
-    sal = salience(acf, fps, bpms)
+    comb = metrical_comb(acf, fps, bpms)
+    if float(comb.max()) <= 0.0:
+        return None  # nothing pulses (in the range asked for)
+    sal = comb + subdivision(acf, fps, bpms)
     if float(sal.max()) <= 0.0:
-        return None
+        sal = comb  # a narrow --bpm-range where no candidate divides in two
     best = float(bpms[int(np.argmax(sal * prior(bpms)))])
     bpm = refine(env, fps, best)
     confidence = float(np.clip(_at(acf, np.array([60.0 * fps / bpm]))[0], 0.0, 1.0))

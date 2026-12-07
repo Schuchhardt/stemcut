@@ -9,9 +9,11 @@
     python scripts/giantsteps_benchmark.py tempo giantsteps-tempo-dataset --librosa
 
 It runs the same code as `stemcut analyze`. Key: exact and MIREX score (see
-key_benchmark.py). Tempo: Accuracy1 (within 4%), Accuracy2 (also x2, x3, x1/2, x1/3)
-and within 0.5 BPM, against the original annotations (Knees et al. 2015) and the
-crowd-corrected v2 (Schreiber & Mueller 2018).
+key_benchmark.py). Tempo: Accuracy1 (within 4%) and Accuracy2 (also x2, x3, x1/2, x1/3)
+against the original annotations (Knees et al. 2015: Beatport's BPM) and the corrected
+v2 (Schreiber & Mueller 2018: the metrical level fixed by listeners, in whole BPM); the
+precision of the readings at the right level, against Beatport's BPM, which for most
+tracks is the producer's exact tempo; and how the misses relate to the tempo.
 """
 
 from __future__ import annotations
@@ -65,10 +67,10 @@ def analyze_all(files: list[Path], todo: frozenset[str], jobs: int) -> dict[str,
 
 
 def table(rows: list[tuple[str, list[float]]], header: list[str]) -> None:
-    print(f"\n{'':22s}{'n':>5s}" + "".join(f"{h:>14s}" for h in header))
+    print(f"\n{'':22s}{'n':>5s}" + "".join(f"{h:>16s}" for h in header))
     for name, values in rows:
         n, cells = values[0], values[1:]
-        print(f"{name:22s}{int(n):5d}" + "".join(f"{c:>14s}" for c in cells))
+        print(f"{name:22s}{int(n):5d}" + "".join(f"{c:>16s}" for c in cells))
 
 
 def by_genre(ids: list[str], genres: dict[str, str], top: int = 8) -> list[tuple[str, list[str]]]:
@@ -100,6 +102,17 @@ def bench_key(root: Path, audio_dir: Path, jobs: int) -> None:
     )
 
 
+RELATIONS = (("x1", 1.0), ("x1/2", 0.5), ("x2", 2.0), ("x2/3", 2 / 3), ("x4/3", 4 / 3), ("x3/2", 1.5))
+
+
+def relation(est: float, ref: float) -> str:
+    """How a reading relates to the tempo: 'x2/3' is 116 for 174."""
+    for name, f in RELATIONS:
+        if abs(est - ref * f) <= 0.04 * ref * f:
+            return name
+    return "other"
+
+
 def bench_tempo(root: Path, audio_dir: Path, jobs: int, with_librosa: bool) -> None:
     v1 = {k: float(v) for k, v in read_annotations(root / "annotations" / "tempo", ".LOFI.bpm").items()}
     v2 = {k: float(v) for k, v in read_annotations(root / "annotations_v2" / "tempo", ".LOFI.bpm").items()}
@@ -120,17 +133,36 @@ def bench_tempo(root: Path, audio_dir: Path, jobs: int, with_librosa: bool) -> N
 
     for label, truth in (("v1 (Knees et al. 2015)", v1), ("v2 (Schreiber & Mueller 2018)", v2)):
         ids = sorted(i for i in est if truth.get(i, 0.0) > 0)
-        print(f"\n== annotations {label}: Accuracy1 / Accuracy2 / within 0.5 BPM")
+        print(f"\n== annotations {label}: Accuracy1 / Accuracy2")
         rows = []
         for name, group in by_genre(ids, genres):
             cells = []
             for values in columns.values():
                 hits = np.array([accuracy(values[i], truth[i]) for i in group])
-                close = np.mean([abs(values[i] - truth[i]) <= 0.5 for i in group]) * 100
-                cells.append(f"{hits[:, 0].mean() * 100:.1f}/{hits[:, 1].mean() * 100:.1f}/{close:.1f}")
+                cells.append(f"{hits[:, 0].mean() * 100:.1f} / {hits[:, 1].mean() * 100:.1f}")
             rows.append((name, [len(group), *cells]))
         table(rows, list(columns))
-        _calibration([(conf[i], accuracy(est[i], truth[i])[1]) for i in ids], "BPM confidence")
+
+    print("\n== precision: readings within 4% of Beatport's BPM (v1) that are within 0.1 / 0.5 BPM")
+    for name, values in columns.items():
+        d = np.array(
+            [abs(values[i] - v1[i]) for i in est if v1.get(i, 0.0) > 0 and accuracy(values[i], v1[i])[0]]
+        )
+        print(
+            f"  {name:10s} n={d.size:4d}  {np.mean(d <= 0.1) * 100:5.1f}% / {np.mean(d <= 0.5) * 100:5.1f}%"
+        )
+
+    print("\n== the reading against v2 (x2/3: 116 for 174)")
+    for name, values in columns.items():
+        ids = [i for i in est if v2.get(i, 0.0) > 0]
+        counts = collections.Counter(relation(values[i], v2[i]) for i in ids)
+        print(
+            f"  {name:10s} "
+            + "  ".join(f"{k} {counts[k] / len(ids) * 100:.1f}%" for k, _ in (*RELATIONS, ("other", 0)))
+        )
+
+    ids = sorted(i for i in est if v2.get(i, 0.0) > 0)
+    _calibration([(conf[i], accuracy(est[i], v2[i])[1]) for i in ids], "BPM confidence (Accuracy2, v2)")
 
 
 def _calibration(pairs: list[tuple[float, bool]], label: str) -> None:

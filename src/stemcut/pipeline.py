@@ -24,11 +24,12 @@ from .errors import StemcutError, friendly_message
 from .key import VERSION as KEY_VERSION
 from .plan import Output, build_outputs, required_stems
 from .report import Reporter
+from .tempo import VERSION as BPM_VERSION
 from .tempo import check_bpm_range
 
 MANIFEST = "stemcut.json"
 EXTENSIONS = {"wav": ".wav", "flac": ".flac", "mp3": ".mp3"}
-ANALYSIS_SETTINGS = ("detect_key", "key_version", "detect_bpm", "bpm_range")
+ANALYSIS_SETTINGS = ("detect_key", "key_version", "detect_bpm", "bpm_version", "bpm_range")
 
 
 @dataclass
@@ -84,6 +85,7 @@ class Options:
             "detect_key": self.detect_key,
             "key_version": KEY_VERSION if self.detect_key else None,
             "detect_bpm": self.detect_bpm,
+            "bpm_version": BPM_VERSION if self.detect_bpm else None,
             "bpm_range": list(self.bpm_range) if self.detect_bpm and self.bpm_range else None,
         }
 
@@ -133,10 +135,10 @@ def plan_song(opts: Options, files: dict[str, Path], manifest: Path) -> Plan:
 
 def _analysis_done(name: str, settings: dict, opts: Options) -> bool:
     if name == "key":
-        # a key from an older detector is read again (stems kept)
+        # a key (or BPM) from an older detector is read again, stems kept
         return bool(settings.get("detect_key")) and settings.get("key_version") == KEY_VERSION
-    if not settings.get("detect_bpm"):
-        return False
+    if not settings.get("detect_bpm") or settings.get("bpm_version") != BPM_VERSION:
+        return False  # never read, or read by an older detector
     # a plain --bpm takes the earlier reading, whatever range it used; an explicit
     # --bpm-range is an instruction, and a different one is read again
     return opts.bpm_range is None or settings.get("bpm_range") == list(opts.bpm_range)
@@ -319,7 +321,8 @@ class Separator:
         if "key" in plan.todo:
             settings["detect_key"], settings["key_version"] = True, KEY_VERSION
         if "bpm" in plan.todo:
-            settings["detect_bpm"], settings["bpm_range"] = True, new["bpm_range"]
+            settings["detect_bpm"], settings["bpm_version"] = True, BPM_VERSION
+            settings["bpm_range"] = new["bpm_range"]
         data.update(found)
         data.update(stemcut=__version__, analyzed=_now(), settings=settings)
         data.setdefault("duration", round(mix.shape[-1] / audio.SAMPLE_RATE, 2))

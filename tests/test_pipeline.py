@@ -8,6 +8,7 @@ from stemcut.errors import StemcutError
 from stemcut.key import VERSION as KEY_VERSION
 from stemcut.pipeline import Options, Separator, song_names
 from stemcut.report import Reporter
+from stemcut.tempo import VERSION as BPM_VERSION
 
 from .conftest import SR, make_mix
 
@@ -254,7 +255,7 @@ def test_manifest_from_before_bpm_is_still_valid(tmp_path, song, fake_engines, m
     run(Options(out_dir=tmp_path), song)
     path = tmp_path / "My Song" / "stemcut.json"
     old = manifest_of(tmp_path)
-    for k in ("detect_bpm", "bpm_range"):
+    for k in ("detect_bpm", "bpm_version", "bpm_range"):
         del old["settings"][k]
     del old["tempo"]
     path.write_text(json.dumps(old))
@@ -277,6 +278,22 @@ def test_key_from_an_older_detector_is_read_again(tmp_path, song, fake_engines):
     assert again["split"] is False and again["key"]["camelot"] and fake_engines["demucs"].calls == 1
     assert manifest_of(tmp_path)["settings"]["key_version"] == KEY_VERSION
     _, done, _ = run(Options(out_dir=tmp_path, detect_key=True), song)
+    assert done is None
+
+
+def test_bpm_from_an_older_detector_is_read_again(tmp_path, song, fake_engines, monkeypatch):
+    fake_tempo(monkeypatch)
+    run(Options(out_dir=tmp_path, detect_bpm=True), song)
+    path = tmp_path / "My Song" / "stemcut.json"
+    old = manifest_of(tmp_path)
+    assert old["settings"]["bpm_version"] == BPM_VERSION
+    del old["settings"]["bpm_version"]  # as written before the detector was versioned
+    old["tempo"] = {"bpm": 116.0, "confidence": 0.5}
+    path.write_text(json.dumps(old))
+    _, again, _ = run(Options(out_dir=tmp_path, detect_bpm=True), song)
+    assert again["split"] is False and again["tempo"]["bpm"] != 116.0 and fake_engines["demucs"].calls == 1
+    assert manifest_of(tmp_path)["settings"]["bpm_version"] == BPM_VERSION
+    _, done, _ = run(Options(out_dir=tmp_path, detect_bpm=True), song)
     assert done is None
 
 
