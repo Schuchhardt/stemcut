@@ -65,10 +65,10 @@ def ffmpeg_has_soxr(path: str) -> bool:
     return "--enable-libsoxr" in out.stdout
 
 
-def decode(path: Path, sr: int = SAMPLE_RATE) -> np.ndarray:
-    """Return a (2, n) float32 array at `sr` Hz."""
+def decode(path: Path, sr: int = SAMPLE_RATE, max_seconds: float | None = None) -> np.ndarray:
+    """Return a (2, n) float32 array at `sr` Hz: the whole file, or its first `max_seconds`."""
     ff = ffmpeg_path()
-    data = _decode_ffmpeg(ff, path, sr) if ff else _decode_soundfile(path, sr)
+    data = _decode_ffmpeg(ff, path, sr, max_seconds) if ff else _decode_soundfile(path, sr, max_seconds)
     if data.shape[-1] == 0:
         raise StemcutError(f"{path.name}: no audio samples")
     if not np.isfinite(data).all():
@@ -76,7 +76,7 @@ def decode(path: Path, sr: int = SAMPLE_RATE) -> np.ndarray:
     return data
 
 
-def _decode_ffmpeg(ff: str, path: Path, sr: int) -> np.ndarray:
+def _decode_ffmpeg(ff: str, path: Path, sr: int, max_seconds: float | None = None) -> np.ndarray:
     resampler = f"aresample={sr}" + (":resampler=soxr" if ffmpeg_has_soxr(ff) else "")
     cmd = [
         ff,
@@ -94,6 +94,7 @@ def _decode_ffmpeg(ff: str, path: Path, sr: int) -> np.ndarray:
         "2",
         "-ar",
         str(sr),
+        *(["-t", f"{max_seconds:g}"] if max_seconds else []),
         "-f",
         "f32le",
         "-acodec",
@@ -109,11 +110,14 @@ def _decode_ffmpeg(ff: str, path: Path, sr: int) -> np.ndarray:
     return raw[: frames * 2].reshape(frames, 2).T.astype(np.float32, copy=True)
 
 
-def _decode_soundfile(path: Path, sr: int) -> np.ndarray:
+def _decode_soundfile(path: Path, sr: int, max_seconds: float | None = None) -> np.ndarray:
     import soundfile as sf
 
     try:
-        data, file_sr = sf.read(str(path), dtype="float32", always_2d=True)
+        with sf.SoundFile(str(path)) as f:
+            file_sr = f.samplerate
+            frames = int(max_seconds * file_sr) if max_seconds else -1
+            data = f.read(frames, dtype="float32", always_2d=True)
     except Exception as e:  # noqa: BLE001 - libsndfile raises a zoo of errors
         raise StemcutError(
             f"cannot read {path.name} ({e}). Install ffmpeg for m4a/aac/opus/video inputs"

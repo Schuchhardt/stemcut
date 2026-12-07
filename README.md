@@ -19,6 +19,8 @@ and BPM. Everything runs on your machine: no accounts, no API keys, no uploads.
 - **Made for batches.** Models load once per run, songs already split are skipped on rerun (or
   only analyzed, if you add `--key` or `--bpm` later), and a broken file is reported without
   stopping the batch.
+- **Key and BPM of a whole library** with `stemcut analyze`, no stems needed: a line per song or
+  a CSV, several songs at a time.
 - **For DJs and producers.** Presets for karaoke, acapellas, two-stem DJ sets and drumless
   practice tracks; custom mixes like `rhythm=drums+bass`; key with Camelot code; BPM precise to
   a tenth on electronic music.
@@ -86,6 +88,30 @@ of the detector is read again on the next `--key`. Changing anything that shapes
 audio (model, `--roformer`, outputs, format, `--shifts`, ...) or a missing stem file redoes the
 song. A broken file does not stop the batch: it is reported and the run goes on (exit code 1 at
 the end).
+
+### Key and BPM only: `stemcut analyze`
+
+No stems, nothing written next to your music: the key and BPM of a file, a folder or a whole
+library, several songs at a time (604 two-minute previews took 2 min 12 s on 4 CPU cores).
+
+```bash
+stemcut analyze ~/Music                       # key (Camelot + name) and BPM, one line per song
+stemcut analyze ~/Music --csv library.csv     # ... also as a spreadsheet, in input order
+stemcut analyze ~/Music/dnb --bpm-range 160-190
+stemcut analyze set.mp3 --key --json          # key only, JSON lines
+```
+
+```
+ 8A  Am     128.0 BPM  Artist - Track.mp3
+11B  A      115.4?BPM  Other - Ballad.mp3
+```
+
+A `?` after the BPM marks a weak pulse (confidence below 0.2): check that one by ear. Folders of
+stemcut's own output (with a `stemcut.json`) are skipped, only the first 10 minutes of a file are
+read (enough for both detectors, and a one-hour DJ mix is not decoded whole), and `-j N` sets
+how many songs run in parallel (default: 4, or fewer cores). The CSV has `file, key, camelot,
+key_score, bpm, bpm_confidence, error`; `--json` streams `start`, a `done` (`input`, `key`,
+`tempo`, `seconds`) or `error` per song, and `summary`.
 
 ### Presets (`-p`)
 

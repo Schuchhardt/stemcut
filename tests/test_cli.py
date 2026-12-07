@@ -62,7 +62,7 @@ def test_json_protocol(tmp_path, song, fake_engines, capsys):
 
 
 def test_bpm_range_implies_bpm(tmp_path, song, fake_engines, monkeypatch, capsys):
-    from stemcut import pipeline
+    from stemcut import analysis
 
     seen = {}
 
@@ -70,7 +70,7 @@ def test_bpm_range_implies_bpm(tmp_path, song, fake_engines, monkeypatch, capsys
         seen["range"] = bpm_range
         return Tempo(174.02, 0.71)
 
-    monkeypatch.setattr(pipeline, "detect_tempo", fake_tempo)
+    monkeypatch.setattr(analysis, "detect_tempo", fake_tempo)
     assert cli.main([str(song), "-o", str(tmp_path), "--bpm-range", "160-190", "--json"]) == cli.EXIT_OK
     done = [json.loads(line) for line in capsys.readouterr().out.splitlines()][-2]
     assert seen["range"] == (160.0, 190.0)

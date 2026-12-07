@@ -17,14 +17,14 @@ from pathlib import Path
 import numpy as np
 
 from . import __version__, audio
+from .analysis import DECODE_SECONDS, analyze
 from .device import device_label, resolve_device
 from .engines import DEFAULT_MODEL, DEMUCS_MODELS, ROFORMER
 from .errors import StemcutError, friendly_message
 from .key import VERSION as KEY_VERSION
-from .key import detect_key
 from .plan import Output, build_outputs, required_stems
 from .report import Reporter
-from .tempo import check_bpm_range, detect_tempo
+from .tempo import check_bpm_range
 
 MANIFEST = "stemcut.json"
 EXTENSIONS = {"wav": ".wav", "flac": ".flac", "mp3": ".mp3"}
@@ -140,19 +140,6 @@ def _analysis_done(name: str, settings: dict, opts: Options) -> bool:
     # a plain --bpm takes the earlier reading, whatever range it used; an explicit
     # --bpm-range is an instruction, and a different one is read again
     return opts.bpm_range is None or settings.get("bpm_range") == list(opts.bpm_range)
-
-
-def analyze(mix: np.ndarray, todo: frozenset[str], bpm_range: tuple[float, float] | None) -> dict:
-    """Key and/or tempo of the mix. Both read the mix alone, so a split run and a later
-    analysis-only run agree (separated drums scored no better on GTZAN for either)."""
-    found: dict = {}
-    if "key" in todo:
-        key = detect_key(mix, audio.SAMPLE_RATE)
-        found["key"] = key.to_dict() if key else None
-    if "bpm" in todo:
-        tempo = detect_tempo(mix, audio.SAMPLE_RATE, bpm_range)
-        found["tempo"] = tempo.to_dict() if tempo else None
-    return found
 
 
 def write_manifest(path: Path, data: dict) -> None:
@@ -324,7 +311,7 @@ class Separator:
         """Stems already there with the same settings: add the missing key/BPM to the
         manifest, keep everything else (and every earlier analysis) as it was."""
         started = time.monotonic()
-        mix = audio.decode(path)
+        mix = audio.decode(path, max_seconds=DECODE_SECONDS)
         found = analyze(mix, plan.todo, self.opts.bpm_range)
         data = dict(plan.previous or {})
         settings = dict(data.get("settings") or {})

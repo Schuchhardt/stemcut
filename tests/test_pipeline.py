@@ -181,7 +181,7 @@ def stem_mtimes(tmp_path):
 
 def fake_tempo(monkeypatch, bpm=128.0):
     """Count tempo calls and return a fixed tempo (the 3 s test song is too short)."""
-    from stemcut import pipeline
+    from stemcut import analysis
     from stemcut.tempo import Tempo
 
     seen = []
@@ -190,7 +190,7 @@ def fake_tempo(monkeypatch, bpm=128.0):
         seen.append(bpm_range)
         return Tempo(bpm if bpm_range is None else bpm_range[1] - 10, 0.8)
 
-    monkeypatch.setattr(pipeline, "detect_tempo", detect)
+    monkeypatch.setattr(analysis, "detect_tempo", detect)
     return seen
 
 

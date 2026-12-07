@@ -4,6 +4,7 @@ stemcut song.mp3                        4 stems with htdemucs
 stemcut song.mp3 --roformer             best vocals (Mel-Band RoFormer) + htdemucs rest
 stemcut *.wav -p karaoke -f mp3         instrumentals as mp3
 stemcut song.wav -s vocals,rhythm=drums+bass --key --bpm --json
+stemcut analyze ~/Music --csv library.csv   key + BPM only, no stems
 stemcut models | doctor | download [model ...]
 """
 
@@ -17,7 +18,7 @@ from pathlib import Path
 from . import __version__
 
 EXIT_OK, EXIT_FAILED, EXIT_USAGE, EXIT_INTERRUPTED = 0, 1, 2, 130
-SUBCOMMANDS = ("models", "doctor", "download")
+SUBCOMMANDS = ("analyze", "models", "doctor", "download")
 
 
 # --------------------------------------------------------------------------- parsers
@@ -41,6 +42,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  instrumental          mix minus vocals   ·   no_drums, no_bass, ... mix minus a stem\n"
             "  rhythm=drums+bass     sum of stems, written as rhythm.<ext>\n\n"
             "other commands:\n"
+            "  stemcut analyze INPUT...     key and BPM only, no stems (see stemcut analyze -h)\n"
             "  stemcut models               list models and whether they are downloaded\n"
             "  stemcut download [MODEL...]  fetch weights ahead of time (roformer, all, ...)\n"
             "  stemcut doctor               check PyTorch, GPU, ffmpeg and the model cache\n"
@@ -116,6 +118,47 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def build_analyze_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="stemcut analyze",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=(
+            "Detect the key (+ Camelot code) and the BPM of songs without splitting them:\n"
+            "about a second per song, nothing written next to your music."
+        ),
+        epilog=(
+            "examples:\n"
+            "  stemcut analyze ~/Music                        key and BPM of a whole library\n"
+            "  stemcut analyze ~/Music --csv library.csv      ... also as a spreadsheet\n"
+            "  stemcut analyze ~/Music/dnb --bpm-range 160-190\n\n"
+            "A ? after the BPM means a weak pulse (rubato, no drums): check it by ear.\n"
+            "Folders that hold stemcut's own output (a stemcut.json) are skipped."
+        ),
+    )
+    p.add_argument("inputs", nargs="+", metavar="INPUT", help="audio files or folders (searched recursively)")
+    p.add_argument("-k", "--key", action="store_true", help="detect the key (default: key and BPM)")
+    p.add_argument("--bpm", action="store_true", help="detect the BPM (default: key and BPM)")
+    p.add_argument(
+        "--bpm-range",
+        metavar="LO-HI",
+        help="only consider tempos in this range, e.g. 160-190 for drum & bass (implies --bpm)",
+    )
+    p.add_argument("--csv", metavar="FILE", help="also write the results to a CSV file, in input order")
+    p.add_argument(
+        "-j",
+        "--jobs",
+        type=int,
+        default=min(4, os.cpu_count() or 1),
+        metavar="N",
+        help="songs analyzed in parallel (default: %(default)s)",
+    )
+    out = p.add_mutually_exclusive_group()
+    out.add_argument("--json", action="store_true", help="machine-readable JSON lines on stdout")
+    out.add_argument("-q", "--quiet", action="store_true", help="only print errors (with --csv)")
+    p.add_argument("-v", "--verbose", action="store_true", help="show library warnings and tracebacks")
+    return p
+
+
 def build_download_parser() -> argparse.ArgumentParser:
     from .engines import DEMUCS_MODELS
 
@@ -133,11 +176,22 @@ def build_download_parser() -> argparse.ArgumentParser:
 # --------------------------------------------------------------------------- inputs
 
 
-def collect_inputs(raw: list[str], out_dir: Path) -> list[Path]:
+def is_stemcut_output(f: Path) -> bool:
+    """A stem written by stemcut: next to a stemcut.json (folder layout), or named
+    "<song> - <stem>.<ext>" next to "<song>.stemcut.json" (flat layout)."""
+    if (f.parent / "stemcut.json").exists():
+        return True
+    song, sep, _ = f.stem.rpartition(" - ")
+    return bool(sep) and (f.parent / f"{song}.stemcut.json").exists()
+
+
+def collect_inputs(raw: list[str], out_dir: Path | None) -> list[Path]:
+    """Files given, plus the audio files in the folders given. `out_dir` (the split's
+    output) is skipped; with None, every folder of stemcut output is."""
     from .audio import AUDIO_EXTENSIONS
     from .errors import StemcutError
 
-    out_dir = out_dir.resolve()
+    out_dir = out_dir.resolve() if out_dir is not None else None
     found: list[Path] = []
     for item in raw:
         path = Path(item).expanduser()
@@ -145,8 +199,11 @@ def collect_inputs(raw: list[str], out_dir: Path) -> list[Path]:
             for f in sorted(path.rglob("*")):
                 if not f.is_file() or f.suffix.lower() not in AUDIO_EXTENSIONS or f.name.startswith("."):
                     continue
+                if out_dir is None:
+                    if is_stemcut_output(f):
+                        continue
                 # never re-split our own output when it lives under the input folder
-                if out_dir == f.resolve().parent or out_dir in f.resolve().parents:
+                elif out_dir == f.resolve().parent or out_dir in f.resolve().parents:
                     continue
                 found.append(f)
         elif path.is_file():
@@ -250,6 +307,49 @@ def cmd_split(argv: list[str]) -> int:
             reporter.emit(type="error", message=friendly_message(e))
         else:
             print(f"stemcut: error: {friendly_message(e)}", file=sys.stderr)
+        return EXIT_FAILED
+    return EXIT_FAILED if failed else EXIT_OK
+
+
+def cmd_analyze(argv: list[str]) -> int:
+    parser = build_analyze_parser()
+    args = parser.parse_args(argv)
+    if args.jobs < 1:
+        parser.error("--jobs must be at least 1")
+    bpm_range = None
+    if args.bpm_range:
+        from .tempo import parse_bpm_range
+
+        try:
+            bpm_range = parse_bpm_range(args.bpm_range)
+        except ValueError as e:
+            parser.error(f"--bpm-range: {e}")
+    want_bpm = args.bpm or bpm_range is not None
+    todo = frozenset(
+        name for name, on in (("key", args.key), ("bpm", want_bpm)) if on or not (args.key or want_bpm)
+    )
+    quiet_libraries(args.verbose, args.json)
+
+    from . import analysis
+    from .errors import StemcutError, friendly_message
+
+    out = analysis.Output(todo, args.json, args.quiet, Path(args.csv).expanduser() if args.csv else None)
+    try:
+        inputs = collect_inputs(args.inputs, None)
+    except StemcutError as e:
+        if args.json:
+            out.emit(type="error", message=str(e))
+        else:
+            print(f"stemcut: error: {e}", file=sys.stderr)
+        return EXIT_USAGE
+    try:
+        _, failed = analysis.run(inputs, todo, bpm_range, args.jobs, out)
+    except KeyboardInterrupt:
+        return EXIT_INTERRUPTED
+    except Exception as e:  # noqa: BLE001 - e.g. a worker killed for lack of memory
+        if args.verbose:
+            raise
+        print(f"stemcut: error: {friendly_message(e)}", file=sys.stderr)
         return EXIT_FAILED
     return EXIT_FAILED if failed else EXIT_OK
 
@@ -385,6 +485,8 @@ def main(argv: list[str] | None = None) -> int:
     safe_console()
     if argv and argv[0] in SUBCOMMANDS and not Path(argv[0]).exists():
         command, rest = argv[0], argv[1:]
+        if command == "analyze":
+            return cmd_analyze(rest)
         if command == "models":
             return cmd_models()
         if command == "doctor":
