@@ -52,6 +52,7 @@ class Options:
     bpm_range: tuple[float, float] | None = None  # BPM search range, e.g. (160, 190) for drum & bass
     consistency: str = mixture.DEFAULT  # how the stems are made to add up to the mix
     sample_rate: str = "source"  # of the files written: "source" or a rate in Hz, e.g. "48000"
+    batch_size: int | None = None  # RoFormer chunks per forward pass; None: by free memory
     force: bool = False
     outputs: list[Output] = field(default_factory=list)
 
@@ -69,6 +70,8 @@ class Options:
             raise StemcutError(
                 f"sample rate must be 'source' or {audio.MIN_RATE}-{audio.MAX_RATE} Hz, not {self.sample_rate!r}"
             )
+        if self.batch_size is not None and self.batch_size < 1:
+            raise StemcutError(f"batch size must be 1 or more, not {self.batch_size}")
         if self.consistency not in mixture.MODES:
             raise StemcutError(
                 f"unknown consistency {self.consistency!r}; choose from {', '.join(mixture.MODES)}"
@@ -235,7 +238,7 @@ class Separator:
             if not roformer_engine.is_cached():
                 self.rep.info(f"downloading Mel-Band RoFormer vocals ({ROFORMER.size}, one time)")
             self.rep.info(f"loading Mel-Band RoFormer on {device_label(self.device)}")
-            engine = roformer_engine.RoformerEngine(self.device)
+            engine = roformer_engine.RoformerEngine(self.device, self.opts.batch_size)
             engine.load()
             self._roformer = engine
         return self._roformer

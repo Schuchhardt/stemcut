@@ -417,6 +417,10 @@ def test_options_validation():
     for bad in ("44.1k", "100", "0"):
         with pytest.raises(StemcutError, match="sample rate"):
             Options(sample_rate=bad)
+    with pytest.raises(StemcutError, match="batch size"):
+        Options(batch_size=0)
+    # how many chunks go through the GPU at once does not change the stems
+    assert Options(batch_size=4).audio_settings() == Options().audio_settings()
     assert Options(fmt="flac").bit_depth == "24"
     assert Options(fmt="wav").bit_depth == "32f"
 

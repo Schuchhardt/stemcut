@@ -379,6 +379,11 @@ input (wav/mp3/…) ──► ffmpeg or libsndfile ──► 44.1 kHz stereo flo
 
 - Models load **once per run** and stay resident for the whole batch.
 - On a GPU the full track stays in RAM and only the chunks go through the GPU (less VRAM).
+- RoFormer works on 8 s chunks. On a GPU several go through the model at once: as many as
+  fit in a third of the free memory (~1 GB each), up to 4, halved automatically if the GPU
+  runs out of memory; `--batch-size N` sets it. On a CPU it is one at a time: two chunks
+  together took 121 s against 56 s for one on a 4-core CPU, so batching does not pay there.
+  The result is the same whatever the batch size.
 - If MPS fails mid-song (ops without an Apple GPU kernel), the song finishes on the CPU
   automatically.
 - Files are written atomically (`.part` + rename): an interrupted run never leaves a

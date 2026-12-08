@@ -126,6 +126,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--overlap", type=float, default=0.25, metavar="F", help="demucs chunk overlap (default: 0.25)"
     )
     p.add_argument(
+        "--batch-size",
+        type=int,
+        default=None,
+        metavar="N",
+        help="RoFormer chunks (8 s each) per pass on the GPU (default: as many as fit, up to 4; "
+        "1 on a CPU, where batching does not pay)",
+    )
+    p.add_argument(
         "--force", action="store_true", help="redo songs that were already split with the same settings"
     )
     out = p.add_mutually_exclusive_group()
@@ -329,6 +337,7 @@ def cmd_split(argv: list[str]) -> int:
             bpm_range=bpm_range,
             consistency=args.consistency,
             sample_rate=args.sr,
+            batch_size=args.batch_size,
             force=args.force,
         )
         inputs = collect_inputs(args.inputs, opts.out_dir)
