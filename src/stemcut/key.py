@@ -20,10 +20,11 @@ A relative major and minor (E minor, G major) share their notes, and only the
 weight of each note tells them apart. Each result carries its relative key, the
 correlation with it and the margin between the two: under CLOSE_MARGIN (11% of
 GTZAN) the reading is right 38% of the time and the relative 23%, against 59% and
-3% above it. Weighting the keys by the bass's tonic (the lowest notes of the mix)
-did not hold up out of sample: the best variant on half of GTZAN (+1.2 points)
-lost 0.7 on the other half, and settling close calls by the bass lost 1.7 points
-on 175 GiantSteps tracks.
+3% above it (GiantSteps: 10% of the tracks, 35% and 15%, against 55% and 6%).
+The bass's tonic (the lowest notes of the mix) did not help: settling close calls
+by it lost 1.2 points on GiantSteps, and a bonus for it (+1.2 on half of GTZAN and
++1.0 on GiantSteps, -0.7 on the other half of GTZAN) left the relative mix-ups
+where they were.
 """
 
 from __future__ import annotations

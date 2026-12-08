@@ -284,12 +284,14 @@ weighs tells them apart. Each reading carries its `relative` key with its own sc
 `margin` between the two. Under 0.1 the reading is `"close": true`, shown as `9B? G` in
 `stemcut analyze` and as `G major (9B) or E minor` after a split: treat both as candidates. On
 GTZAN that happens on 11% of the clips, which are right 38% of the time and their relative 23%
-(above 0.1: 59% and 3%). On GiantSteps close calls are rarer (10 of 175 tracks: 3 right, 1 the
-relative), and 7 of its 8 relative mix-ups had a wider margin, so a clear margin is no
-guarantee. For harmonic mixing the two share the Camelot number (9A, 9B), so a relative mix-up
-still mixes. Settling close calls by the bass (the lowest notes, where the tonic usually sits)
-was tried and did not hold up: the best variant gained 1.2 points on one half of GTZAN and lost
-0.7 on the other, and lost 1.7 on GiantSteps.
+(above 0.1: 59% and 3%); on GiantSteps, 10% of the tracks, right 35% of the time and their
+relative 15% (above: 55% and 6%). Many relative mix-ups still come with a wider margin (half on
+GTZAN, four in five on GiantSteps), so a clear margin is no guarantee. For harmonic mixing the
+two share the Camelot number (9A, 9B), so a relative mix-up still mixes. The bass (the lowest
+notes, where the tonic usually sits) was tried as a tie-breaker and not adopted: settling close
+calls by it lost 1.2 points on GiantSteps; a bonus for the bass's tonic gained 1.2 on one half of
+GTZAN and 1.0 on GiantSteps but lost 0.7 on the other half of GTZAN, and on neither dataset did
+it reduce the relative mix-ups, the one confusion it was meant for.
 
 The key and the BPM are read from the mix (removing the separated drums made no real
 difference: 20.9% vs 19.8% exact on 86 clips with the plain chroma), so they come out the same
