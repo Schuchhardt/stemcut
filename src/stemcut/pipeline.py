@@ -51,6 +51,7 @@ class Options:
     detect_bpm: bool = False
     bpm_range: tuple[float, float] | None = None  # BPM search range, e.g. (160, 190) for drum & bass
     consistency: str = mixture.DEFAULT  # how the stems are made to add up to the mix
+    sample_rate: str = "source"  # of the files written: "source" or a rate in Hz, e.g. "48000"
     force: bool = False
     outputs: list[Output] = field(default_factory=list)
 
@@ -61,6 +62,13 @@ class Options:
             self.bit_depth = audio.default_bit_depth(self.fmt)
         if self.fmt == "flac" and self.bit_depth == "32f":
             raise StemcutError("flac has no float samples: use --bit-depth 16 or 24")
+        self.sample_rate = str(self.sample_rate)
+        if self.sample_rate != "source" and not (
+            self.sample_rate.isdigit() and audio.MIN_RATE <= int(self.sample_rate) <= audio.MAX_RATE
+        ):
+            raise StemcutError(
+                f"sample rate must be 'source' or {audio.MIN_RATE}-{audio.MAX_RATE} Hz, not {self.sample_rate!r}"
+            )
         if self.consistency not in mixture.MODES:
             raise StemcutError(
                 f"unknown consistency {self.consistency!r}; choose from {', '.join(mixture.MODES)}"
@@ -90,6 +98,7 @@ class Options:
             "model": self.model,
             "roformer": self.roformer,
             "consistency": self.effective_consistency(),
+            "sample_rate": self.sample_rate,
             "shifts": self.shifts,
             "overlap": self.overlap,
             "outputs": [asdict(o) | {"parts": list(o.parts)} for o in self.outputs],
@@ -97,6 +106,15 @@ class Options:
             "bit_depth": self.bit_depth if self.fmt != "mp3" else None,
             "bitrate": self.bitrate if self.fmt == "mp3" else None,
         }
+
+    def output_rate(self, path: Path) -> int:
+        """Rate of the files written for this input: the source's (or the one asked
+        for), within what the format holds; 44.1 kHz when the source's is unknown."""
+        if self.sample_rate == "source":
+            sr = audio.probe_rate(path) or audio.SAMPLE_RATE
+        else:
+            sr = int(self.sample_rate)
+        return audio.mp3_rate(sr) if self.fmt == "mp3" else sr
 
     def analysis_settings(self) -> dict:
         return {
@@ -273,6 +291,21 @@ class Separator:
         residual = round(before, 2) if before is not None and math.isfinite(before) else None
         return raw, {"mode": mode, "residual_db": residual}
 
+    def to_rate(
+        self, path: Path, sr: int, raw: dict[str, np.ndarray], reconciled: dict | None
+    ) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+        """The mix decoded at `sr` (the original samples, at the source's own rate) and the
+        stems resampled to it. `mix - stem` outputs are taken from that mix, so they null
+        against the original file; with consistency on, the stems are reconciled with it
+        again: what lies above the models' 22 kHz band goes to `other`."""
+        out_mix = audio.decode(path, sr=sr)
+        n = out_mix.shape[-1]
+        raw = {name: audio.fit(audio.resample(a, audio.SAMPLE_RATE, sr), n) for name, a in raw.items()}
+        if reconciled and reconciled["mode"] != "off":
+            locked = frozenset({"vocals"}) if self.opts.roformer else frozenset()
+            raw, _ = mixture.apply(out_mix, raw, reconciled["mode"], locked)
+        return out_mix, raw
+
     # ------------------------------------------------------------------ files
 
     def process(self, path: Path, song: str) -> dict | None:
@@ -290,8 +323,12 @@ class Separator:
         started = time.monotonic()
         mix = audio.decode(path)
         raw, reconciled = self.reconcile(mix, self.separate_raw(mix))
+        sr = opts.output_rate(path)
+        out_mix = mix
+        if sr != audio.SAMPLE_RATE:
+            out_mix, raw = self.to_rate(path, sr, raw, reconciled)
 
-        rendered = {o.name: render(o, mix, raw) for o in opts.outputs}
+        rendered = {o.name: render(o, out_mix, raw) for o in opts.outputs}
         gain_db = 0.0
         if not audio.is_lossless_float(opts.fmt, opts.bit_depth):
             top = max(audio.peak(a) for a in rendered.values())
@@ -310,9 +347,7 @@ class Separator:
         # old and new files must not make a later run skip the song as finished
         manifest.unlink(missing_ok=True)
         for o in opts.outputs:
-            audio.write(
-                files[o.name], rendered[o.name], audio.SAMPLE_RATE, opts.fmt, opts.bit_depth, opts.bitrate
-            )
+            audio.write(files[o.name], rendered[o.name], sr, opts.fmt, opts.bit_depth, opts.bitrate)
             self.rep.stem(o.name, files[o.name])
 
         found = analyze(mix, plan.todo, opts.bpm_range)
@@ -325,7 +360,7 @@ class Separator:
                 "input": str(path),
                 "created": _now(),
                 "duration": duration,
-                "sample_rate": audio.SAMPLE_RATE,
+                "sample_rate": sr,
                 "device": self.device,
                 "seconds": seconds,
                 "gain_db": round(gain_db, 2),

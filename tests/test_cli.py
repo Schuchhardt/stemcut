@@ -31,6 +31,8 @@ def test_usage_errors_exit_2(tmp_path, song, capsys):
     assert cli.main([str(song), "-o", str(tmp_path), "-s", "voice"]) == cli.EXIT_USAGE
     assert "unknown stem 'voice'" in capsys.readouterr().err
     assert cli.main([str(tmp_path / "nope.wav")]) == cli.EXIT_USAGE
+    assert cli.main([str(song), "-o", str(tmp_path), "--sr", "44.1k"]) == cli.EXIT_USAGE
+    assert "sample rate" in capsys.readouterr().err
     with pytest.raises(SystemExit) as e:
         cli.main([str(song), "--overlap", "1.5"])
     assert e.value.code == 2

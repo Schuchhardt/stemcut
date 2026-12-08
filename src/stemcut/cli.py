@@ -81,6 +81,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--bitrate", type=int, default=320, metavar="KBPS", help="mp3 bitrate (default: 320)")
     p.add_argument(
+        "--sr",
+        default="source",
+        metavar="HZ",
+        help="sample rate of the files written: source (default: the input's own, so 48 kHz stays "
+        "48 kHz) or a rate such as 44100 or 48000",
+    )
+    p.add_argument(
         "--layout",
         choices=("folder", "flat"),
         default="folder",
@@ -321,6 +328,7 @@ def cmd_split(argv: list[str]) -> int:
             detect_bpm=args.bpm or bpm_range is not None,
             bpm_range=bpm_range,
             consistency=args.consistency,
+            sample_rate=args.sr,
             force=args.force,
         )
         inputs = collect_inputs(args.inputs, opts.out_dir)

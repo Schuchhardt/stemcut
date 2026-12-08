@@ -85,6 +85,7 @@ stemcut ~/Music/sets/ -o ~/Stems -f mp3      # a whole folder (recursive) to 320
 stemcut *.flac -f flac --bit-depth 24 --key  # 24-bit FLAC + key and Camelot code
 stemcut song.mp3 --key --bpm                 # key and BPM in stemcut.json
 stemcut ~/Music/dnb/ --bpm-range 160-190     # BPM searched within the genre's range
+stemcut video.mov --sr 48000                 # stems at 48 kHz (default: the source's rate)
 ```
 
 Running the same command again **skips** songs already split with the same settings (handy when
@@ -184,6 +185,18 @@ This writes into your music, so it is careful:
 In integer formats (anything but float WAV), if a stem goes over 0 dBFS **the same gain is
 applied to every stem of the song** (not a per-stem limiter), so they stay balanced and summable;
 the gain is recorded as `gain_db` in the manifest.
+
+**Sample rate (`--sr`).** The models run at 44.1 kHz, but the stems are written **at the rate of
+the original** (`--sr source`, the default): a 48 kHz video soundtrack or a 96 kHz master gets
+48/96 kHz stems that still add up to the original file sample for sample. `--sr 44100` or
+`--sr 48000` force a rate. MP3 only holds up to 48 kHz, so a 96 kHz source becomes 48 kHz MP3
+stems (and 88.2 kHz becomes 44.1 kHz). The rate written is `sample_rate` in `stemcut.json`.
+
+**Size.** Float WAV is the default because a stem can legitimately peak above 0 dBFS (two
+stems cancelling in the mix): 32-bit float keeps that without touching the gain. It costs
+~21 MB per stereo minute at 44.1 kHz (~85 MB per stem for a 4-minute song, ~340 MB for 4 stems).
+`--bit-depth 24` is 25% smaller and `-f flac` (24-bit) less than half, both with the shared gain
+described above when a stem would clip; `-f mp3` is ~10 MB per 4-minute stem.
 
 ## Key and BPM
 
@@ -360,7 +373,7 @@ input (wav/mp3/…) ──► ffmpeg or libsndfile ──► 44.1 kHz stereo flo
          Mel-Band RoFormer (vocals, fp16 on GPU)                demucs htdemucs / _ft / _6s
                        └───────────────────────────┬───────────────────────────┘
                                                    ▼
-           outputs: stem · mix − stem · sum of stems ──► wav / flac / mp3 (atomic writes)
+           outputs: stem · mix − stem · sum of stems ──► source rate ──► wav / flac / mp3
                                                    └──► stemcut.json (+ key / Camelot, BPM)
 ```
 

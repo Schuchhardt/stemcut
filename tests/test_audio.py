@@ -68,3 +68,48 @@ def test_decode_garbage_is_a_clean_error(tmp_path):
     bad.write_bytes(b"not audio at all" * 100)
     with pytest.raises(StemcutError, match="bad.mp3"):
         audio.decode(bad)
+
+
+@pytest.mark.parametrize("src,dst", [(44100, 48000), (48000, 44100), (44100, 96000), (22050, 44100)])
+def test_resample_keeps_tones_and_length(src, dst):
+    n = int(1.3 * src) + 7
+    t = np.arange(n) / src
+    x = np.stack([np.sin(2 * np.pi * 1000 * t), 0.5 * np.sin(2 * np.pi * 5000 * t)]).astype(np.float32)
+    y = audio.resample(x, src, dst)
+    assert y.dtype == np.float32 and y.shape[0] == 2 and abs(y.shape[1] - n * dst / src) <= 1
+    t2 = np.arange(y.shape[1]) / dst
+    ref = np.stack([np.sin(2 * np.pi * 1000 * t2), 0.5 * np.sin(2 * np.pi * 5000 * t2)])
+    mid = slice(dst // 10, -dst // 10)  # away from the edges, where the tones start abruptly
+    err = np.sum((y[:, mid] - ref[:, mid]) ** 2) / np.sum(ref[:, mid] ** 2)
+    assert 10 * np.log10(err) < -80
+
+
+def test_probe_rate(tmp_path, monkeypatch):
+    path = tmp_path / "x.wav"
+    sf.write(path, make_mix(0.2, sr=48000).T, 48000)
+    assert audio.probe_rate(path) == 48000
+    monkeypatch.setenv("STEMCUT_FFMPEG", str(tmp_path / "no-ffmpeg-here"))
+    assert audio.probe_rate(tmp_path / "missing.m4a") is None
+
+
+@needs_ffmpeg
+def test_probe_rate_through_ffmpeg(tmp_path):
+    import subprocess
+
+    path = tmp_path / "x.m4a"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=f=440:r=48000:d=0.3", "-c:a", "aac", str(path)],
+        check=True,
+    )
+    assert audio.probe_rate(path) == 48000
+
+
+def test_mp3_rate():
+    assert [audio.mp3_rate(r) for r in (44100, 48000, 96000, 88200, 192000, 32000)] == [
+        44100,
+        48000,
+        48000,
+        44100,
+        48000,
+        32000,
+    ]

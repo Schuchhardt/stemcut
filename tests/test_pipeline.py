@@ -1,9 +1,11 @@
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
 import soundfile as sf
 
+from stemcut import audio
 from stemcut.errors import StemcutError
 from stemcut.key import VERSION as KEY_VERSION
 from stemcut.pipeline import Options, Separator, song_names
@@ -359,6 +361,50 @@ def test_summary_counts_analysis_only_songs(tmp_path, song, fake_engines, monkey
     assert name == "summary" and args[:3] == (1, 0, 0) and args[4] == 1
 
 
+def song_at(tmp_path, sr, seconds=3.0):
+    path = tmp_path / "in" / "My Song.wav"
+    path.parent.mkdir(exist_ok=True)
+    sf.write(path, make_mix(seconds, sr=sr).T, sr, subtype="FLOAT")
+    return path
+
+
+@pytest.mark.parametrize("roformer", [False, True])
+def test_stems_keep_the_source_rate_and_add_up_to_it(tmp_path, fake_engines, roformer):
+    path = song_at(tmp_path, 48000)
+    original = sf.read(path, dtype="float32")[0].T
+    opts = Options(out_dir=tmp_path / "out", roformer=roformer, stems="vocals,drums,bass,other,instrumental")
+    _, result, _ = run(opts, path)
+    stems = {name: sf.read(f, dtype="float32") for name, f in result["files"].items()}
+    assert {sr for _, sr in stems.values()} == {48000}
+    data = {name: d.T for name, (d, _) in stems.items()}
+    assert data["vocals"].shape == original.shape
+    # the four stems rebuild the original 48 kHz file, and the instrumental nulls against it
+    np.testing.assert_allclose(
+        sum(data[s] for s in ("vocals", "drums", "bass", "other")), original, atol=1e-5
+    )
+    np.testing.assert_allclose(data["vocals"] + data["instrumental"], original, atol=1e-6)
+    manifest = json.loads((tmp_path / "out" / "My Song" / "stemcut.json").read_text())
+    assert manifest["sample_rate"] == 48000 and manifest["settings"]["sample_rate"] == "source"
+    assert manifest["duration"] == pytest.approx(3.0, abs=1e-3)
+
+
+def test_sample_rate_asked_for(tmp_path, song, fake_engines):
+    _, result, _ = run(Options(out_dir=tmp_path, sample_rate="48000"), song)
+    info = sf.info(result["files"]["vocals"])
+    assert info.samplerate == 48000 and info.frames == 144000  # 3 s
+    _, again, _ = run(Options(out_dir=tmp_path, sample_rate=48000), song)
+    assert again is None  # the same setting, however it was spelled
+    _, changed, _ = run(Options(out_dir=tmp_path), song)
+    assert changed["split"] is True and sf.info(changed["files"]["vocals"]).samplerate == SR
+
+
+def test_mp3_at_a_rate_it_cannot_hold(tmp_path, fake_engines):
+    path = song_at(tmp_path, 96000, seconds=1.0)
+    _, result, _ = run(Options(out_dir=tmp_path / "out", fmt="mp3", preset="acapella"), path)
+    assert json.loads((tmp_path / "out" / "My Song" / "stemcut.json").read_text())["sample_rate"] == 48000
+    assert all(audio.probe_rate(Path(f)) == 48000 for f in result["files"].values())
+
+
 def test_options_validation():
     with pytest.raises(StemcutError):
         Options(model="nope")
@@ -368,6 +414,9 @@ def test_options_validation():
         Options(bpm_range=(190.0, 160.0))
     with pytest.raises(StemcutError, match="consistency"):
         Options(consistency="maybe")
+    for bad in ("44.1k", "100", "0"):
+        with pytest.raises(StemcutError, match="sample rate"):
+            Options(sample_rate=bad)
     assert Options(fmt="flac").bit_depth == "24"
     assert Options(fmt="wav").bit_depth == "32f"
 
