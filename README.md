@@ -152,6 +152,36 @@ This writes into your music, so it is careful:
 - A file that cannot be tagged is reported with the reason and makes the exit code 1; its key
   and BPM are still printed.
 
+### Comparing stems: `stemcut compare`
+
+```bash
+stemcut song.wav --best -o out                               # stemcut's stems
+stemcut compare song.wav ~/Downloads/moises/song out/song    # vs another tool's export
+stemcut compare song.wav moises/ out/song -o compare.md      # report to a file (--json: JSON)
+```
+
+For a commercial song there are no true stems to score against, so `compare` measures what can
+be measured, and prints a Markdown report. Each folder of stems is first **aligned** to the mix
+(an MP3 export is often a few ms late) and **gain-matched** to it (one gain for the whole set,
+least squares), so a set exported quieter is not penalised. Then, per set and per group
+(vocals, drums, bass, and the rest):
+
+| Metric | What it says |
+| --- | --- |
+| mix reconstruction (dB) | how well the stems add back up to the mix (≥ 100 dB: exactly) |
+| floor (dB) | the quietest 10% of 100 ms frames against the loudest 5%: how silent the stem is where it should be. Bleed raises it |
+| level (dB) | the group's energy against the mix's |
+| agreement with the first set (dB) | 10·log10(‖a‖² / ‖a − b‖²): SDR with the first set standing in for the truth |
+| envelope correlation | of the 100 ms loudness curves: do the two sets agree on *when* each part plays |
+
+A folder written by stemcut is read from its `stemcut.json` (only the model stems, not the
+instrumental or `no_<stem>`); any other folder by file name (`Song_Vocals.mp3`, `drums.wav`,
+`Keys.wav` goes to the rest), leaving out mixes, instrumentals, metronome and count-in tracks.
+Agreement is symmetric and says how *different* two sets are, not which is better: with MUSDB's
+true stems as the first set it is exactly the SDR that `scripts/benchmark.py` reports. Between
+two tools, a low floor and a high reconstruction are the signs of the cleaner set, and listening
+to where they disagree settles the rest.
+
 ### Presets (`-p`)
 
 | Preset | Writes | For |

@@ -12,6 +12,7 @@ stemcut models | doctor | download [model ...]
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from pathlib import Path
@@ -19,7 +20,7 @@ from pathlib import Path
 from . import __version__
 
 EXIT_OK, EXIT_FAILED, EXIT_USAGE, EXIT_INTERRUPTED = 0, 1, 2, 130
-SUBCOMMANDS = ("analyze", "models", "doctor", "download")
+SUBCOMMANDS = ("analyze", "compare", "models", "doctor", "download")
 
 
 # --------------------------------------------------------------------------- parsers
@@ -44,6 +45,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  rhythm=drums+bass     sum of stems, written as rhythm.<ext>\n\n"
             "other commands:\n"
             "  stemcut analyze INPUT...     key and BPM only, no stems (see stemcut analyze -h)\n"
+            "  stemcut compare MIX DIR...   measure sets of stems of a song against each other\n"
             "  stemcut models               list models and whether they are downloaded\n"
             "  stemcut download [MODEL...]  fetch weights ahead of time (roformer, all, ...)\n"
             "  stemcut doctor               check PyTorch, GPU, ffmpeg and the model cache\n"
@@ -217,6 +219,32 @@ def build_download_parser() -> argparse.ArgumentParser:
         metavar="MODEL",
         help=f"{', '.join(DEMUCS_MODELS)}, roformer or all (default: htdemucs)",
     )
+    return p
+
+
+def build_compare_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="stemcut compare",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=(
+            "Measure sets of stems of the same song (stemcut's, another tool's) against the mix and\n"
+            "against the first set: alignment, gain, how well they add up to the mix, how quiet\n"
+            "each group is where it should be silent (bleed), and how close the sets are."
+        ),
+        epilog=(
+            "example:\n"
+            "  stemcut song.wav --best -o out\n"
+            "  stemcut compare song.wav ~/Downloads/moises-song out/song -o compare.md"
+        ),
+    )
+    p.add_argument("mix", type=Path, metavar="MIX", help="the original song")
+    p.add_argument(
+        "folders", nargs="+", type=Path, metavar="DIR", help="folders of stems; the first is the reference"
+    )
+    p.add_argument(
+        "-o", "--out", type=Path, metavar="FILE", help="write the report here instead of printing it"
+    )
+    p.add_argument("--json", action="store_true", help="JSON instead of Markdown")
     return p
 
 
@@ -475,6 +503,30 @@ def cmd_download(argv: list[str]) -> int:
     return EXIT_OK
 
 
+def cmd_compare(argv: list[str]) -> int:
+    args = build_compare_parser().parse_args(argv)
+    from . import compare
+    from .errors import StemcutError
+
+    missing = [str(p) for p in (args.mix, *args.folders) if not p.exists()]
+    if missing:
+        print(f"stemcut compare: error: not found: {', '.join(missing)}", file=sys.stderr)
+        return EXIT_USAGE
+    try:
+        report = compare.compare(args.mix, args.folders)
+    except StemcutError as e:
+        print(f"stemcut compare: error: {e}", file=sys.stderr)
+        return EXIT_FAILED
+    text = json.dumps(report, indent=1) + "\n" if args.json else compare.markdown(report)
+    if args.out:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(text, encoding="utf-8")
+        print(f"stemcut compare: report -> {args.out}", file=sys.stderr)
+    else:
+        sys.stdout.write(text)
+    return EXIT_OK
+
+
 def cmd_doctor() -> int:
     quiet_libraries(False, False)
     import platform
@@ -549,6 +601,8 @@ def main(argv: list[str] | None = None) -> int:
         command, rest = argv[0], argv[1:]
         if command == "analyze":
             return cmd_analyze(rest)
+        if command == "compare":
+            return cmd_compare(rest)
         if command == "models":
             return cmd_models()
         if command == "doctor":
