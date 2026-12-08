@@ -17,6 +17,7 @@ from pathlib import Path
 import numpy as np
 
 from . import __version__, audio
+from . import consistency as mixture
 from .analysis import DECODE_SECONDS, analyze
 from .device import device_label, resolve_device
 from .engines import DEFAULT_MODEL, DEMUCS_MODELS, ROFORMER
@@ -49,6 +50,7 @@ class Options:
     detect_key: bool = False
     detect_bpm: bool = False
     bpm_range: tuple[float, float] | None = None  # BPM search range, e.g. (160, 190) for drum & bass
+    consistency: str = mixture.DEFAULT  # how the stems are made to add up to the mix
     force: bool = False
     outputs: list[Output] = field(default_factory=list)
 
@@ -59,6 +61,10 @@ class Options:
             self.bit_depth = audio.default_bit_depth(self.fmt)
         if self.fmt == "flac" and self.bit_depth == "32f":
             raise StemcutError("flac has no float samples: use --bit-depth 16 or 24")
+        if self.consistency not in mixture.MODES:
+            raise StemcutError(
+                f"unknown consistency {self.consistency!r}; choose from {', '.join(mixture.MODES)}"
+            )
         if self.bpm_range is not None:
             try:
                 check_bpm_range(self.bpm_range)
@@ -67,11 +73,23 @@ class Options:
         if not self.outputs:
             self.outputs = build_outputs(DEMUCS_MODELS[self.model].stems, self.stems, self.preset)
 
+    def runs_demucs(self) -> bool:
+        """Demucs runs unless RoFormer alone gives every stem asked for (vocals, instrumental)."""
+        need = required_stems(self.outputs)
+        return bool(need - {"vocals"}) if self.roformer else bool(need)
+
+    def effective_consistency(self) -> str:
+        """Consistency needs every stem of the model, which only a demucs pass gives;
+        RoFormer alone (karaoke, acapella) has nothing to reconcile: its vocals are
+        locked and mix - vocals already sums exactly."""
+        return self.consistency if self.runs_demucs() else "off"
+
     def audio_settings(self) -> dict:
         """What shapes the stems: a rerun with the same ones reuses them."""
         return {
             "model": self.model,
             "roformer": self.roformer,
+            "consistency": self.effective_consistency(),
             "shifts": self.shifts,
             "overlap": self.overlap,
             "outputs": [asdict(o) | {"parts": list(o.parts)} for o in self.outputs],
@@ -211,14 +229,20 @@ class Separator:
             self.rep.warn(note)
 
     def separate_raw(self, mix: np.ndarray) -> dict[str, np.ndarray]:
+        """The engines' stems: the ones the outputs need, or, when the stems are made to
+        add up to the mix, every stem of the model (the residual is shared among them,
+        so a stem comes out the same whichever outputs were asked for)."""
         raw: dict[str, np.ndarray] = {}
-        if self.opts.roformer and "vocals" in self.need:
+        need = set(self.need)
+        if self.opts.effective_consistency() != "off":
+            need = set(DEMUCS_MODELS[self.opts.model].stems)
+        if self.opts.roformer and "vocals" in need:
             engine = self._roformer_engine()
             self.rep.stage("vocals", "vocals · roformer")
             raw["vocals"] = engine.separate(mix, self.rep.progress)
             self.rep.stage_end()
             self._note_fallback(engine)
-        rest = self.need - raw.keys()
+        rest = need - raw.keys()
         if rest:
             engine = self._demucs_engine()
             label = "stems" if not raw else "instruments"
@@ -233,6 +257,21 @@ class Separator:
                 fixed[:, :n] = data[:, :n]
                 raw[name] = fixed
         return raw
+
+    def reconcile(self, mix: np.ndarray, raw: dict[str, np.ndarray]) -> tuple[dict, dict | None]:
+        """Make the stems add up to the mix; returns them and the manifest's record."""
+        if not self.opts.runs_demucs():
+            return raw, None  # RoFormer alone: nothing to reconcile
+        mode = self.opts.effective_consistency()
+        before = None
+        if mode != "off":
+            locked = frozenset({"vocals"}) if self.opts.roformer else frozenset()
+            raw, before = mixture.apply(mix, raw, mode, locked)
+        elif set(raw) >= set(DEMUCS_MODELS[self.opts.model].stems):
+            before = mixture.residual_db(mix, sum(raw.values()))  # measured, left as it is
+        # how far the models' stems were from adding up to the mix, before (dB vs the mix)
+        residual = round(before, 2) if before is not None and math.isfinite(before) else None
+        return raw, {"mode": mode, "residual_db": residual}
 
     # ------------------------------------------------------------------ files
 
@@ -250,7 +289,7 @@ class Separator:
 
         started = time.monotonic()
         mix = audio.decode(path)
-        raw = self.separate_raw(mix)
+        raw, reconciled = self.reconcile(mix, self.separate_raw(mix))
 
         rendered = {o.name: render(o, mix, raw) for o in opts.outputs}
         gain_db = 0.0
@@ -290,6 +329,7 @@ class Separator:
                 "device": self.device,
                 "seconds": seconds,
                 "gain_db": round(gain_db, 2),
+                "consistency": reconciled,
                 "key": found.get("key"),
                 "tempo": found.get("tempo"),
                 "files": {name: p.name for name, p in files.items()},

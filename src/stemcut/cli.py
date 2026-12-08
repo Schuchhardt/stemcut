@@ -96,6 +96,13 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="LO-HI",
         help="only consider tempos in this range, e.g. 160-190 for drum & bass (implies --bpm)",
     )
+    p.add_argument(
+        "--consistency",
+        default="wiener",
+        choices=("wiener", "other", "off"),
+        help="make the stems add up to the mix: wiener shares what the models left out among the "
+        "stems by spectral energy (default), other puts it all in other, off keeps the raw model output",
+    )
     p.add_argument("-d", "--device", default="auto", choices=DEVICES, help="compute device (default: auto)")
     p.add_argument(
         "--shifts",
@@ -305,6 +312,7 @@ def cmd_split(argv: list[str]) -> int:
             detect_key=args.key,
             detect_bpm=args.bpm or bpm_range is not None,
             bpm_range=bpm_range,
+            consistency=args.consistency,
             force=args.force,
         )
         inputs = collect_inputs(args.inputs, opts.out_dir)
