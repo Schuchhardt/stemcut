@@ -13,8 +13,10 @@ Usage:
     python scripts/benchmark.py MUSDB18HQ/test --roformer --excerpt 60 --limit 5 --batch-size 2   # speed
 
 SDR is the MDX-challenge "global" SDR of each track, 10*log10(|s|^2 / |s - s_hat|^2),
-then the mean (and median) over tracks. `instrumental` (mix minus vocals) is scored
-against drums+bass+other. `recon` is how well the four stems add up to the mix,
+then the mean (and median) over tracks; a stem whose reference is silent in the scored
+excerpt (50 dB under the mix) is left out for that track. `instrumental` (mix minus
+vocals) is scored against drums+bass+other. `recon` is how well the four stems add up
+to the mix,
 10*log10(|mix|^2 / |mix - sum|^2): above ~100 dB they sum to it to float precision.
 
 One separation is scored with every --consistency mode asked for (default: all three),
@@ -45,6 +47,7 @@ from stemcut.pipeline import Options, Separator  # noqa: E402
 from stemcut.report import Reporter  # noqa: E402
 
 STEMS = ("vocals", "drums", "bass", "other")
+SILENT = 1e-5  # -50 dB
 SCORED = (*STEMS, "instrumental")
 
 
@@ -116,12 +119,23 @@ def separate(sep: Separator, mix: np.ndarray, roformer: bool, cache: Path | None
     return demucs, hit
 
 
-def score(mix: np.ndarray, refs: dict[str, np.ndarray], stems: dict[str, np.ndarray]) -> dict[str, float]:
-    """SDR of each reference stem; with htdemucs_6s, `other` is other + guitar + piano."""
+def silent(ref: np.ndarray, mix: np.ndarray) -> bool:
+    """A reference stem 50 dB under the mix (no drums in this excerpt, ...): its SDR would
+    only measure how little the estimate leaks, around -60 dB, and swamp the mean."""
+    return float(np.sum(ref.astype(np.float64) ** 2)) < SILENT * float(np.sum(mix.astype(np.float64) ** 2))
+
+
+def score(
+    mix: np.ndarray, refs: dict[str, np.ndarray], stems: dict[str, np.ndarray]
+) -> dict[str, float | None]:
+    """SDR of each reference stem (None where the reference is silent); with htdemucs_6s,
+    `other` is other + guitar + piano."""
     est = {s: stems[s] for s in ("vocals", "drums", "bass")}
     est["other"] = sum(a for name, a in stems.items() if name not in est)
     est["instrumental"] = mix - stems["vocals"]
-    row = {name: sdr(refs[name], est[name]) for name in SCORED}
+    row: dict[str, float | None] = {
+        name: None if silent(refs[name], mix) else sdr(refs[name], est[name]) for name in SCORED
+    }
     total = sum(a.astype(np.float64) for a in stems.values())
     row["recon"] = min(150.0, -consistency.residual_db(mix, total))  # 150: equal to float precision
     return row
@@ -183,7 +197,11 @@ def main() -> int:
                 fixed, _ = consistency.apply(mix, stems, mode, locked)
                 name = " ".join(x for x in (args.model, label, f"[{mode}]") if x)
                 results.setdefault(name, {})[track.name] = score(mix, refs, fixed)
-        line = "  ".join(f"{k} {v:5.2f}" for k, v in results[name][track.name].items() if k != "recon")
+        line = "  ".join(
+            f"{k} {v:5.2f}" if v is not None else f"{k}   -  "
+            for k, v in results[name][track.name].items()
+            if k != "recon"
+        )
         print(f"{track.name[:34]:<34} {line}", flush=True)
 
     width = max(len(n) for n in results)
@@ -191,14 +209,23 @@ def main() -> int:
     for name, per_track in results.items():
         cells = []
         for metric in (*SCORED, "recon"):
-            values = [row[metric] for row in per_track.values()]
-            cells.append(f"{statistics.mean(values):5.2f} ({statistics.median(values):5.2f})")
+            values = [row[metric] for row in per_track.values() if row[metric] is not None]
+            cells.append(
+                f"{statistics.mean(values):5.2f} ({statistics.median(values):5.2f})" if values else "-"
+            )
         print(f"{name:<{width}}  " + "  ".join(f"{c:>12}" for c in cells))
     print(
         "mean (median) over",
         len(tracks),
         "tracks" + (f", {args.excerpt:g} s excerpts" if args.excerpt else ""),
     )
+    first = next(iter(results.values()))
+    skipped = {m: sum(row[m] is None for row in first.values()) for m in SCORED}
+    if any(skipped.values()):
+        print(
+            "silent references left out: "
+            + ", ".join(f"{m} in {k} track{'s' if k > 1 else ''}" for m, k in skipped.items() if k)
+        )
     for engine, (audio_s, spent) in TIMING.items():
         batch = f", batch {sep._roformer.batch_size}" if engine == "roformer" and sep._roformer else ""
         print(
