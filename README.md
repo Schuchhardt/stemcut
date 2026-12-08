@@ -380,6 +380,33 @@ separation), but it is slow on a CPU. Without a GPU, `htdemucs` is the sweet spo
 Hugging Face cache (`~/.cache/huggingface`; set `HF_HOME` to move it), or ahead of time with
 `stemcut download roformer htdemucs_ft`. `stemcut models` shows what is downloaded.
 
+### Stems that add up to the mix (`--consistency`)
+
+Separation models do not return stems that add back up to the mix exactly: whatever they
+leave out, or count twice, is simply lost. With RoFormer the gap is wider, because the vocals
+come from one model and the rest from another: on 25 MUSDB18 test excerpts the four stems
+rebuilt the mix to only 20 dB (30 dB with htdemucs alone), and with `-m htdemucs_6s` and
+RoFormer vocals to 14 dB on a 15 s clip. So by default stemcut puts the difference back
+(`--consistency wiener`): the residual, mix − sum of the stems, is shared out per frequency bin
+(4096-point STFT) in proportion to each stem's energy there, so each stem gets back the part of
+the mix that sounds like it. RoFormer's vocals are kept as they are (the cleanest stem; mix −
+vocals stays bit-exact). The stems then add up to the mix to float precision.
+
+| htdemucs + RoFormer, 25 excerpts | Drums | Bass | Other | Mix rebuilt to |
+| --- | ---: | ---: | ---: | ---: |
+| `--consistency off` (raw model output) | 10.85 | 8.07 | 6.66 | 20.1 dB |
+| `--consistency other` (all of it into `other`) | 10.85 | 8.07 | 7.27 | exact |
+| `--consistency wiener` (default) | **11.15** | 8.03 | **7.58** | exact |
+
+SDR in dB, `scripts/benchmark.py --roformer --excerpt 20 --every 2` (every other track of the
+MUSDB18-HQ test split, 20 s from the middle of each). Vocals (12.76) and instrumental (21.49)
+are the same in all three rows. With htdemucs alone the residual is smaller and so is the
+change: drums +0.04, instrumental +0.21 dB. `stemcut.json` records the mode and how far the raw
+stems were from the mix (`consistency.residual_db`).
+
+Songs split by an earlier stemcut are split again on the next run, as for any change of
+settings: their stems did not add up to the mix, and were always written at 44.1 kHz.
+
 ## Automation: `--json`
 
 With `--json`, stdout is a stream of JSON events (one per line) and the exit code says whether
