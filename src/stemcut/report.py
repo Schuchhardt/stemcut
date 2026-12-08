@@ -194,6 +194,8 @@ class HumanReporter(Reporter):
         key = result.get("key")
         if key:
             line += f"  · key {key['name']} ({key['camelot']})"
+            if key.get("close"):
+                line += f" or {key['relative']['name']}"
         tempo = result.get("tempo")
         if tempo:
             line += f"  · {tempo['bpm']:g} BPM"

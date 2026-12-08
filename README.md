@@ -208,7 +208,9 @@ stemcut ~/Music/dnb/ --bpm-range 160-190     # implies --bpm
 Both land in `stemcut.json` and in the `done` event of `--json`:
 
 ```json
-"key":   {"name": "A minor", "short": "Am", "camelot": "8A", "tonic": 9, "mode": "minor", "score": 0.81},
+"key":   {"name": "A minor", "short": "Am", "camelot": "8A", "tonic": 9, "mode": "minor", "score": 0.81,
+          "relative": {"name": "C major", "short": "C", "camelot": "8B", "score": 0.52},
+          "margin": 0.29, "close": false},
 "tempo": {"bpm": 128.0, "confidence": 0.67}
 ```
 
@@ -245,6 +247,18 @@ still gets *a* key: treat it as a hint, more so on those genres.
 The key `score` (how well the chroma matches the key profile) is not a confidence, unlike the
 BPM's: on GiantSteps the quarter of readings with the lowest scores was right 43% of the time
 and the other three 54-60%, so it does not single out the wrong ones; do not filter on it.
+
+**Relative major or minor.** E minor and G major share every note; only how much each note
+weighs tells them apart. Each reading carries its `relative` key with its own score, and the
+`margin` between the two. Under 0.1 the reading is `"close": true`, shown as `9B? G` in
+`stemcut analyze` and as `G major (9B) or E minor` after a split: treat both as candidates. On
+GTZAN that happens on 11% of the clips, which are right 38% of the time and their relative 23%
+(above 0.1: 59% and 3%). On GiantSteps close calls are rarer (10 of 175 tracks: 3 right, 1 the
+relative), and 7 of its 8 relative mix-ups had a wider margin, so a clear margin is no
+guarantee. For harmonic mixing the two share the Camelot number (9A, 9B), so a relative mix-up
+still mixes. Settling close calls by the bass (the lowest notes, where the tonic usually sits)
+was tried and did not hold up: the best variant gained 1.2 points on one half of GTZAN and lost
+0.7 on the other, and lost 1.7 on GiantSteps.
 
 The key and the BPM are read from the mix (removing the separated drums made no real
 difference: 20.9% vs 19.8% exact on 86 clips with the plain chroma), so they come out the same

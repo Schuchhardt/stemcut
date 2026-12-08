@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from stemcut.key import Key, camelot, detect_key
+from stemcut.key import CLOSE_MARGIN, Key, camelot, detect_key
 
 SR = 44100
 
@@ -33,6 +33,9 @@ def test_a_minor():
     key = detect_key(a_minor(), SR)
     assert (key.tonic, key.mode) == (9, "minor")
     assert key.name == "A minor" and key.short == "Am" and key.camelot == "8A"
+    # its relative, C major, shares every note: scored lower, but reported
+    assert key.relative.name == "C major" and key.relative.camelot == "8B"
+    assert key.relative_score < key.score and key.margin == pytest.approx(key.score - key.relative_score)
 
 
 def test_g_major_stereo_input():
@@ -145,3 +148,20 @@ def test_key_dict():
         "mode": "minor",
         "score": 0.812,
     }
+
+
+def test_key_dict_with_its_relative():
+    d = Key(4, "minor", 0.7, 0.65).to_dict()
+    assert d["name"] == "E minor" and d["margin"] == 0.05 and d["close"] is True
+    assert d["relative"] == {"name": "G major", "short": "G", "camelot": "9B", "score": 0.65}
+    far = Key(7, "major", 0.8, 0.8 - CLOSE_MARGIN - 0.01).to_dict()
+    assert far["relative"]["name"] == "E minor" and far["close"] is False
+
+
+@pytest.mark.parametrize(
+    "tonic,mode,relative", [(0, "major", "A minor"), (9, "minor", "C major"), (2, "minor", "F major")]
+)
+def test_relative_keys(tonic, mode, relative):
+    key = Key(tonic, mode, 0.5, 0.4)
+    assert key.relative.name == relative and key.relative.relative.name == key.name
+    assert key.relative.camelot[:-1] == key.camelot[:-1]  # same number on the wheel
