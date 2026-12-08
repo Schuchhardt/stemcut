@@ -15,11 +15,13 @@ Usage:
 SDR is the MDX-challenge "global" SDR of each track, 10*log10(|s|^2 / |s - s_hat|^2),
 then the mean (and median) over tracks; a stem whose reference is silent in the scored
 excerpt (50 dB under the mix) is left out for that track. `instrumental` (mix minus
-vocals) is scored against drums+bass+other. `recon` is how well the four stems add up
-to the mix,
+vocals) is scored against drums+bass+other, only where there are vocals: without them
+it is the whole mix, and its SDR (30-50 dB) would only measure how little leaks into
+the vocals. `recon` is how well the stems add up to the mix,
 10*log10(|mix|^2 / |mix - sum|^2): above ~100 dB they sum to it to float precision.
 
-One separation is scored with every --consistency mode asked for (default: all three),
+One separation is scored with every --consistency mode asked for (default: all three;
+`auto` is `other` with htdemucs_6s and `wiener` otherwise; vocals are never changed),
 and with --roformer the same Demucs pass is also scored without RoFormer, at no extra
 cost. --cache keeps the models' raw stems, so a long run can be resumed and scored
 again without separating anything. The speed of each engine (seconds of audio per
@@ -128,14 +130,16 @@ def silent(ref: np.ndarray, mix: np.ndarray) -> bool:
 def score(
     mix: np.ndarray, refs: dict[str, np.ndarray], stems: dict[str, np.ndarray]
 ) -> dict[str, float | None]:
-    """SDR of each reference stem (None where the reference is silent); with htdemucs_6s,
-    `other` is other + guitar + piano."""
+    """SDR of each reference stem (None where the reference is silent, and instrumental
+    where the vocals are); with htdemucs_6s, `other` is other + guitar + piano."""
     est = {s: stems[s] for s in ("vocals", "drums", "bass")}
     est["other"] = sum(a for name, a in stems.items() if name not in est)
     est["instrumental"] = mix - stems["vocals"]
     row: dict[str, float | None] = {
         name: None if silent(refs[name], mix) else sdr(refs[name], est[name]) for name in SCORED
     }
+    if row["vocals"] is None:
+        row["instrumental"] = None
     total = sum(a.astype(np.float64) for a in stems.values())
     row["recon"] = min(150.0, -consistency.residual_db(mix, total))  # 150: equal to float precision
     return row

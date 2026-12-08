@@ -15,7 +15,8 @@ writes the stems as WAV, FLAC or MP3, plus a `stemcut.json` per song with its ke
 and BPM. Everything runs on your machine: no accounts, no API keys, no uploads.
 
 - **State-of-the-art quality.** RoFormer vocals score ~3 dB SDR above Demucs
-  ([numbers](#models-and-quality)), and instrumentals null perfectly against the original.
+  ([numbers](#models-and-quality)), instrumentals null perfectly against the original, and the
+  stems add back up to the mix: nothing the models missed is lost.
 - **Made for batches.** Models load once per run, songs already split are skipped on rerun (or
   only analyzed, if you add `--key` or `--bpm` later), and a broken file is reported without
   stopping the batch.
@@ -359,52 +360,74 @@ mix. So stemcut reads the mix, and `--bpm` works the same with any preset or mod
 
 | Model | Download | Stems | Vocals | Drums | Bass | Other | Instrumental | CPU speed* |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `htdemucs` (default) | 81 MB | 4 | 11.25 | 14.51 | 10.03 | 10.49 | 19.14 | 2.9× |
-| `-m htdemucs_ft` | 321 MB | 4 | 11.61 | 14.93 | 10.18 | 10.69 | 19.50 | 0.72× |
-| `--roformer` (+ htdemucs) | +913 MB | 4 | **14.31** | 14.48 | 10.04 | 10.49 | **22.20** | 0.27× |
-| `--best` (ft + roformer)† | 1.2 GB | 4 | **14.31** | 14.93 | 10.18 | 10.69 | **22.20** | ~0.2× |
+| `htdemucs` (default) | 81 MB | 4 | 9.42 | 10.89 | 8.08 | 6.66 | 14.84 | 2.9× |
+| `-m htdemucs_ft` | 321 MB | 4 | 9.74 | 11.05 | **8.30** | 6.75 | 15.15 | 0.74× |
+| `-m htdemucs_6s` | 53 MB | 6 | 9.34 | 10.56 | 7.33 | 6.13† | 14.78 | 3.7× |
+| `--roformer` (+ htdemucs) | +913 MB | 4 | **12.76** | 11.15 | 8.03 | 7.58 | **18.09** | 0.22× |
+| `--best` (ft + roformer) | 1.2 GB | 4 | **12.76** | **11.31** | 8.27 | **7.61** | **18.09** | 0.18× |
+| `--best -m htdemucs_6s` | 1 GB | 6 | **12.76** | 10.56 | 7.33 | 6.83† | **18.09** | 0.22× |
 
-SDR in dB (higher is better), measured with [`scripts/benchmark.py`](scripts/benchmark.py) on
-three ~48 s excerpts from the MUSDB18 **test** split (BKS – *Too Much*, Juliet's Rescue –
-*Heartbeats*, The Mountaineering Club – *Mallory*). A small sample: good for comparing engines
-with each other, not a paper-grade figure.
-\* 4-core x86 CPU, no GPU (speed = seconds of audio processed per second of compute: 2.9× = a
-4-minute song in ~1.5 min; 0.27× = ~15 min). A GPU (CUDA/MPS) is much faster; not measured here.
-† Derived row, not a separate run: `--best` takes the RoFormer vocals and everything else from
-`htdemucs_ft`, so it inherits those columns; its speed is the estimated sum of both passes.
+SDR in dB (higher is better) with the default `--consistency auto`, measured with
+[`scripts/benchmark.py`](scripts/benchmark.py) `--excerpt 20 --every 2`: 20 s from the middle of
+every other track of the MUSDB18-HQ **test** split (25 tracks), mean over tracks. A stem whose
+reference is silent in the excerpt is left out for that track, and the instrumental is scored
+only where there are vocals (without them it is the whole mix, and its 30–50 dB would swamp the
+mean). Over all 50 test tracks, Demucs alone, the vocals / instrumental are 9.32 / 15.52
+(htdemucs), 9.62 / 15.81 (htdemucs_ft) and 9.27 / 15.48 (htdemucs_6s). Excerpts rather than
+whole songs: good for comparing engines with each other, not a paper-grade figure.
+\* 4-core x86 CPU, no GPU, 30 s excerpts (speed = seconds of audio processed per second of
+compute: 2.9× = a 4-minute song in ~1.4 min; 0.22× = ~18 min). RoFormer alone runs at 0.24×;
+the rows with it add both passes. A GPU (CUDA/MPS) is much faster; not measured here.
+† With htdemucs_6s, `other` is scored as other + guitar + piano: MUSDB18 has no separate
+guitar and piano references.
 
-In short: **RoFormer adds ~3 dB SDR on vocals and instrumentals** (a big step in source
+In short: **RoFormer adds ~3.3 dB SDR on vocals and instrumentals** (a big step in source
 separation), but it is slow on a CPU. Without a GPU, `htdemucs` is the sweet spot, and
 `-r -p karaoke` / `-r -p acapella` run RoFormer alone.
 
 `htdemucs_ft` (321 MB, ~4× slower than htdemucs) gives somewhat cleaner stems; `htdemucs_6s`
-(53 MB) adds guitar and piano (piano is the weakest stem). Weights are downloaded once to the
+(53 MB) adds guitar and piano, a few tenths of a dB behind on the other stems (piano is the
+weakest stem). Weights are downloaded once to the
 Hugging Face cache (`~/.cache/huggingface`; set `HF_HOME` to move it), or ahead of time with
 `stemcut download roformer htdemucs_ft`. `stemcut models` shows what is downloaded.
 
 ### Stems that add up to the mix (`--consistency`)
 
 Separation models do not return stems that add back up to the mix exactly: whatever they
-leave out, or count twice, is simply lost. With RoFormer the gap is wider, because the vocals
-come from one model and the rest from another: on 25 MUSDB18 test excerpts the four stems
-rebuilt the mix to only 20 dB (30 dB with htdemucs alone), and with `-m htdemucs_6s` and
-RoFormer vocals to 14 dB on a 15 s clip. So by default stemcut puts the difference back
-(`--consistency wiener`): the residual, mix − sum of the stems, is shared out per frequency bin
-(4096-point STFT) in proportion to each stem's energy there, so each stem gets back the part of
-the mix that sounds like it. RoFormer's vocals are kept as they are (the cleanest stem; mix −
-vocals stays bit-exact). The stems then add up to the mix to float precision.
+leave out, or count twice, is simply lost. On the 50 MUSDB18-HQ test excerpts the raw stems
+rebuild the mix to only 29 dB with htdemucs, 21 dB with htdemucs_ft and 20 dB with
+htdemucs_6s. With RoFormer the gap is wider, because the vocals come from one model and the
+rest from another: 20, 18 and 17 dB.
 
-| htdemucs + RoFormer, 25 excerpts | Drums | Bass | Other | Mix rebuilt to |
-| --- | ---: | ---: | ---: | ---: |
-| `--consistency off` (raw model output) | 10.85 | 8.07 | 6.66 | 20.1 dB |
-| `--consistency other` (all of it into `other`) | 10.85 | 8.07 | 7.27 | exact |
-| `--consistency wiener` (default) | **11.15** | 8.03 | **7.58** | exact |
+So by default (`--consistency auto`) stemcut puts the residual, mix − sum of the stems, back
+into the stems, which then add up to the mix to float precision. **The vocals are never
+changed**: mix − vocals stays exactly the instrumental the vocal model left, and giving the
+vocals a share cost htdemucs_6s 0.3 dB of vocal SDR (in 35 of 47 excerpts with vocals). The
+residual goes to the other stems:
 
-SDR in dB, `scripts/benchmark.py --roformer --excerpt 20 --every 2` (every other track of the
-MUSDB18-HQ test split, 20 s from the middle of each). Vocals (12.76) and instrumental (21.49)
-are the same in all three rows. With htdemucs alone the residual is smaller and so is the
-change: drums +0.04, instrumental +0.21 dB. `stemcut.json` records the mode and how far the raw
-stems were from the mix (`consistency.residual_db`).
+- `wiener`, what `auto` picks with htdemucs and htdemucs_ft: it is shared out among drums,
+  bass and other per frequency bin (4096-point STFT), in proportion to each stem's energy
+  there, so each stem gets back the part of the mix that sounds like it.
+- `other`, what `auto` picks with htdemucs_6s: all of it goes into `other`. Sharing it with
+  6s's guitar and piano cost bass 0.17 dB (in more than half the excerpts); `other` changes
+  no stem but `other`.
+- `off` keeps the raw model output.
+
+| Change in SDR, `auto` vs `off` | Mode | Drums | Bass | Other | Mix rebuilt to |
+| --- | --- | ---: | ---: | ---: | ---: |
+| htdemucs (50 excerpts) | wiener | +0.10 | +0.02 | −0.04 | 29 dB → exact |
+| htdemucs_ft (50) | wiener | +0.03 | −0.10 | +0.07 | 21 dB → exact |
+| htdemucs_6s (50) | other | 0 | 0 | **+0.45** | 20 dB → exact |
+| htdemucs + RoFormer (25) | wiener | **+0.30** | −0.05 | **+0.93** | 20 dB → exact |
+| htdemucs_ft + RoFormer (25) | wiener | +0.17 | +0.02 | **+0.91** | 18 dB → exact |
+| htdemucs_6s + RoFormer (25) | other | 0 | 0 | **+1.34** | 17 dB → exact |
+
+Mean change per excerpt, `scripts/benchmark.py --excerpt 20` (standard errors 0.02–0.35 dB:
+with Demucs alone the changes are within noise, in bold the ones well outside it). Vocals and
+instrumental are unchanged in every row. Where the models leave more out, with RoFormer vocals,
+putting it back helps most. The rule was chosen on the even tracks and checked on the odd
+ones; RoFormer was only run on the even ones. `stemcut.json` records the mode used
+(`consistency.mode`) and how far the raw stems were from the mix (`consistency.residual_db`).
 
 Songs split by an earlier stemcut are split again on the next run, as for any change of
 settings: their stems did not add up to the mix, and were always written at 44.1 kHz.
@@ -446,6 +469,8 @@ input (wav/mp3/…) ──► ffmpeg or libsndfile ──► 44.1 kHz stereo flo
                        ▼ (--roformer, vocals wanted)                           ▼ (other stems)
          Mel-Band RoFormer (vocals, fp16 on GPU)                demucs htdemucs / _ft / _6s
                        └───────────────────────────┬───────────────────────────┘
+                                                   ▼
+            add up to the mix: residual → drums / bass / other (vocals untouched)
                                                    ▼
            outputs: stem · mix − stem · sum of stems ──► source rate ──► wav / flac / mp3
                                                    └──► stemcut.json (+ key / Camelot, BPM)
