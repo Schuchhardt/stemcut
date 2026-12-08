@@ -2,6 +2,7 @@
 
 stemcut song.mp3                        4 stems with htdemucs
 stemcut song.mp3 --roformer             best vocals (Mel-Band RoFormer) + htdemucs rest
+stemcut song.mp3 --best -m htdemucs_6s  6 stems with RoFormer vocals
 stemcut *.wav -p karaoke -f mp3         instrumentals as mp3
 stemcut song.wav -s vocals,rhythm=drums+bass --key --bpm --json
 stemcut analyze ~/Music --csv library.csv   key + BPM only, no stems
@@ -53,9 +54,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "-m",
         "--model",
-        default=DEFAULT_MODEL,
         choices=list(DEMUCS_MODELS),
-        help=f"demucs model (default: {DEFAULT_MODEL}; htdemucs_6s adds guitar + piano)",
+        help=f"demucs model (default: {DEFAULT_MODEL}, htdemucs_ft with --best; htdemucs_6s adds guitar + piano)",
     )
     p.add_argument(
         "-r",
@@ -63,7 +63,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="vocals with Mel-Band RoFormer: cleanest vocals/instrumental (+913 MB, one time)",
     )
-    p.add_argument("--best", action="store_true", help="shortcut for --model htdemucs_ft --roformer")
+    p.add_argument(
+        "--best",
+        action="store_true",
+        help="RoFormer vocals + htdemucs_ft for the rest; with -m htdemucs_6s: 6 stems with RoFormer vocals",
+    )
     sel = p.add_mutually_exclusive_group()
     sel.add_argument(
         "-s", "--stems", metavar="LIST", help="outputs to write, e.g. vocals,drums or instrumental"
@@ -275,8 +279,12 @@ def quiet_libraries(verbose: bool, json_mode: bool) -> None:
 def cmd_split(argv: list[str]) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    from .engines import DEFAULT_MODEL
+
     if args.best:
-        args.model, args.roformer = "htdemucs_ft", True
+        # an explicit -m wins: --best -m htdemucs_6s is 6 stems with RoFormer vocals
+        args.model, args.roformer = args.model or "htdemucs_ft", True
+    args.model = args.model or DEFAULT_MODEL
     if args.shifts < 0 or not 0.0 <= args.overlap < 1.0 or args.bitrate not in range(32, 321):
         parser.error("--shifts must be >= 0, --overlap in [0, 1), --bitrate between 32 and 320")
     bpm_range = None

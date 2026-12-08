@@ -83,6 +83,15 @@ def test_best_shortcut(tmp_path, song, fake_engines, capsys):
     assert start["model"] == "htdemucs_ft" and start["roformer"] is True
 
 
+def test_best_keeps_an_explicit_model(tmp_path, song, fake_engines, capsys):
+    args = [str(song), "-o", str(tmp_path), "--best", "-m", "htdemucs_6s", "--json"]
+    assert cli.main(args) == cli.EXIT_OK
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert lines[0]["model"] == "htdemucs_6s" and lines[0]["roformer"] is True
+    assert lines[0]["outputs"] == ["drums", "bass", "other", "vocals", "guitar", "piano"]
+    assert fake_engines["roformer"].calls == 1 and fake_engines["demucs"].calls == 1
+
+
 def test_failed_file_exit_code(tmp_path, song, fake_engines, capsys):
     bad = tmp_path / "bad.wav"
     bad.write_bytes(b"garbage")
