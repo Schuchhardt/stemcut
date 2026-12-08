@@ -143,6 +143,32 @@ def test_roformer_alone_has_nothing_to_reconcile(tmp_path, song, fake_engines):
     assert again is None  # the setting changes nothing here, so nothing is redone
 
 
+def test_demucs_alone_keeps_its_vocals(tmp_path, song, mix, fake_engines):
+    fake_engines["demucs"].fractions = dict(fake_engines["demucs"].fractions, vocals=0.3)  # 10% missing
+    run(Options(out_dir=tmp_path), song)
+    stems = stems_of(tmp_path)
+    np.testing.assert_allclose(sum(stems.values()), mix, atol=1e-6)
+    np.testing.assert_allclose(stems["vocals"], mix * 0.3, atol=1e-6)  # untouched
+    for name, frac in (("drums", 0.1), ("bass", 0.2), ("other", 0.3)):
+        np.testing.assert_allclose(stems[name], mix * (frac + 0.1 * frac**2 / 0.14), atol=1e-5)
+    assert manifest_of(tmp_path)["settings"]["consistency"] == "wiener"
+    _, again, _ = run(Options(out_dir=tmp_path, consistency="wiener"), song)
+    assert again is None  # auto is wiener here: the same stems, nothing to redo
+
+
+def test_auto_puts_the_residual_in_other_with_6_stems(tmp_path, song, mix, fake_engines):
+    six = dict(fake_engines["demucs"].fractions, vocals=0.25, guitar=0.05, piano=0.05)  # 5% missing
+    fake_engines["demucs"].fractions = six
+    run(Options(out_dir=tmp_path, model="htdemucs_6s"), song)
+    stems = stems_of(tmp_path, tuple(six))
+    np.testing.assert_allclose(sum(stems.values()), mix, atol=1e-6)
+    np.testing.assert_allclose(stems["other"], mix * 0.35, atol=1e-6)
+    for name in ("vocals", "drums", "bass", "guitar", "piano"):
+        np.testing.assert_allclose(stems[name], mix * six[name], atol=1e-6)
+    manifest = manifest_of(tmp_path)
+    assert manifest["consistency"]["mode"] == "other" and manifest["settings"]["consistency"] == "other"
+
+
 def test_changing_consistency_splits_again(tmp_path, song, fake_engines):
     run(Options(out_dir=tmp_path), song)
     _, again, _ = run(Options(out_dir=tmp_path, consistency="off"), song)

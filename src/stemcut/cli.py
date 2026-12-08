@@ -111,10 +111,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--consistency",
-        default="wiener",
-        choices=("wiener", "other", "off"),
+        default="auto",
+        choices=("auto", "wiener", "other", "off"),
         help="make the stems add up to the mix: wiener shares what the models left out among the "
-        "stems by spectral energy (default), other puts it all in other, off keeps the raw model output",
+        "instrument stems by spectral energy, other puts it all in other, auto (default) is other "
+        "with htdemucs_6s and wiener otherwise, off keeps the raw model output. Vocals are never changed",
     )
     p.add_argument("-d", "--device", default="auto", choices=DEVICES, help="compute device (default: auto)")
     p.add_argument(

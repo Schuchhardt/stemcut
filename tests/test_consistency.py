@@ -74,3 +74,11 @@ def test_needs_a_free_other_stem():
         consistency.apply(mix, {"vocals": mix, "other": mix}, "other", frozenset({"other"}))
     with pytest.raises(ValueError, match="unknown"):
         consistency.apply(mix, {"other": mix}, "maybe")
+
+
+def test_auto_resolves_by_model():
+    assert consistency.resolve("auto", "htdemucs") == "wiener"
+    assert consistency.resolve("auto", "htdemucs_ft") == "wiener"
+    assert consistency.resolve("auto", "htdemucs_6s") == "other"
+    assert consistency.resolve("off", "htdemucs_6s") == "off"
+    assert consistency.resolve("wiener", "htdemucs_6s") == "wiener"

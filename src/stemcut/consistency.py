@@ -4,14 +4,18 @@ A separator's stems never sum exactly to the mix: each model leaves something ou
 and with --roformer the vocals come from one model and the rest from another, so
 whatever Demucs had put in *its* vocals that is not voice (reverb tails, synth leads,
 guitar harmonics) is in no stem at all, and voice that RoFormer caught but Demucs left
-in `other` is counted twice. The residual, mix minus the sum of the stems, is put back:
+in `other` is counted twice. The residual, mix minus the sum of the stems, is put back
+into the instrument stems; the vocals are never touched (with Demucs alone, sharing
+it with them cost its vocals 0.08 dB SDR with htdemucs_ft and 0.31 dB with
+htdemucs_6s), so mix - vocals is the same whatever the mode:
 
-- "wiener": shared among the stems bin by bin of a short-time spectrum, in proportion
-  to each stem's energy there, so each stem takes back what most likely belongs to
-  it. A stem from a dedicated model (RoFormer vocals) is locked: it keeps its clean
-  gaps, and the others absorb the residual (voice counted twice comes out of
-  `other`, where it was bleed).
+- "wiener": shared among the instrument stems bin by bin of a short-time spectrum,
+  in proportion to each stem's energy there, so each stem takes back what most
+  likely belongs to it (voice counted twice comes out of `other`, where it was bleed).
 - "other": all of it into `other`, the catch-all stem.
+- "auto" (default): "other" with htdemucs_6s, whose residual is mostly the guitar and
+  piano parts it misses (shared by energy, it cost bass 0.14-0.22 dB SDR), else
+  "wiener".
 - "off": the stems as the models wrote them.
 
 Either way the stems then sum to the mix to float precision.
@@ -23,13 +27,21 @@ import math
 
 import numpy as np
 
-MODES = ("wiener", "other", "off")
-DEFAULT = "wiener"
+MODES = ("auto", "wiener", "other", "off")
+DEFAULT = "auto"
 CATCH_ALL = "other"
+LOCKED = frozenset({"vocals"})  # never given any of the residual
 N_FFT = 4096  # 93 ms at 44.1 kHz
 HOP = N_FFT // 4
 BLOCK = 256  # frames per block: keeps memory flat on long tracks
 EPS = 1e-10  # energy given to the catch-all stem, so a bin where every stem is silent goes there
+
+
+def resolve(mode: str, model: str) -> str:
+    """The mode "auto" stands for with this Demucs model."""
+    if mode != "auto":
+        return mode
+    return "other" if model == "htdemucs_6s" else "wiener"
 
 
 def residual_db(mix: np.ndarray, total: np.ndarray) -> float:

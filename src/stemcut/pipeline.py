@@ -93,7 +93,7 @@ class Options:
         """Consistency needs every stem of the model, which only a demucs pass gives;
         RoFormer alone (karaoke, acapella) has nothing to reconcile: its vocals are
         locked and mix - vocals already sums exactly."""
-        return self.consistency if self.runs_demucs() else "off"
+        return mixture.resolve(self.consistency, self.model) if self.runs_demucs() else "off"
 
     def audio_settings(self) -> dict:
         """What shapes the stems: a rerun with the same ones reuses them."""
@@ -286,8 +286,7 @@ class Separator:
         mode = self.opts.effective_consistency()
         before = None
         if mode != "off":
-            locked = frozenset({"vocals"}) if self.opts.roformer else frozenset()
-            raw, before = mixture.apply(mix, raw, mode, locked)
+            raw, before = mixture.apply(mix, raw, mode, mixture.LOCKED)
         elif set(raw) >= set(DEMUCS_MODELS[self.opts.model].stems):
             before = mixture.residual_db(mix, sum(raw.values()))  # measured, left as it is
         # how far the models' stems were from adding up to the mix, before (dB vs the mix)
@@ -305,8 +304,7 @@ class Separator:
         n = out_mix.shape[-1]
         raw = {name: audio.fit(audio.resample(a, audio.SAMPLE_RATE, sr), n) for name, a in raw.items()}
         if reconciled and reconciled["mode"] != "off":
-            locked = frozenset({"vocals"}) if self.opts.roformer else frozenset()
-            raw, _ = mixture.apply(out_mix, raw, reconciled["mode"], locked)
+            raw, _ = mixture.apply(out_mix, raw, reconciled["mode"], mixture.LOCKED)
         return out_mix, raw
 
     # ------------------------------------------------------------------ files

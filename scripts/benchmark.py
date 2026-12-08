@@ -192,9 +192,10 @@ def main() -> int:
             stems = {s: raw[s] for s in DEMUCS_MODELS[args.model].stems}
             if use_roformer:
                 stems["vocals"] = raw["roformer_vocals"]
-            locked = frozenset({"vocals"}) if use_roformer else frozenset()
             for mode in modes:
-                fixed, _ = consistency.apply(mix, stems, mode, locked)
+                fixed, _ = consistency.apply(
+                    mix, stems, consistency.resolve(mode, args.model), consistency.LOCKED
+                )
                 name = " ".join(x for x in (args.model, label, f"[{mode}]") if x)
                 results.setdefault(name, {})[track.name] = score(mix, refs, fixed)
         line = "  ".join(
