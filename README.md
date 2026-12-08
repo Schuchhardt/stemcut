@@ -75,6 +75,7 @@ stemcut song.mp3                             # 4 stems with htdemucs (fast)
 stemcut song.mp3 --roformer                  # vocals with Mel-Band RoFormer (the cleanest)
 stemcut song.mp3 --best                      # top quality: htdemucs_ft + RoFormer
 stemcut song.mp3 -m htdemucs_6s              # 6 stems: + guitar, piano
+stemcut song.mp3 --best -m htdemucs_6s       # 6 stems with RoFormer vocals
 
 stemcut song.wav -p karaoke                  # instrumental only
 stemcut song.wav -p two-stems -r             # vocals + instrumental (they sum exactly to the original)
