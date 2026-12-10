@@ -6,6 +6,7 @@ import pytest
 import soundfile as sf
 
 from stemcut import analysis, audio, cli
+from stemcut.key import Key
 from stemcut.tempo import Tempo
 
 from .conftest import SR, make_mix
@@ -79,6 +80,17 @@ def test_key_only(library, capsys):
     assert cli.main(["analyze", str(library / "a.wav"), "--key", "--json", "-j", "1"]) == cli.EXIT_OK
     done = [json.loads(x) for x in capsys.readouterr().out.splitlines() if '"done"' in x][0]
     assert done["key"]["camelot"] and "tempo" not in done
+
+
+def test_a_close_call_with_the_relative_key_is_flagged(library, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(analysis, "detect_key", lambda audio, sr: Key(7, "major", 0.70, 0.66))
+    out_csv = tmp_path / "keys.csv"
+    args = ["analyze", str(library / "a.wav"), "--key", "--csv", str(out_csv), "-j", "1"]
+    assert cli.main(args) == cli.EXIT_OK
+    captured = capsys.readouterr()
+    assert " 9B? G " in captured.out and "relative" in captured.err
+    row = next(csv.DictReader(out_csv.open(encoding="utf-8")))
+    assert row["key"] == "G" and row["key_relative"] == "Em" and row["key_margin"] == "0.04"
 
 
 def test_parallel_workers_match_a_single_process(library, capsys):

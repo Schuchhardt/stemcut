@@ -99,11 +99,12 @@ def ensure_checkpoint() -> str:
 class RoformerEngine:
     stems = ("vocals",)
 
-    def __init__(self, device: str):
+    def __init__(self, device: str, batch_size: int | None = None):
         self.device = device
         self.use_half = device in ("cuda", "mps")
         self.model = None
         self.fallback_note: str | None = None
+        self.batch_size = batch_size  # None: auto_batch_size() once the model is loaded
 
     def load(self) -> None:
         if self.model is not None:
@@ -141,6 +142,7 @@ class RoformerEngine:
             self.model = None
             release_memory("mps")
             self.device, self.use_half = "cpu", False
+            self.batch_size = 1
             self.fallback_note = f"MPS failed ({str(e)[:120]}); continuing on CPU"
             progress(0.0)
             self.model = self._build(ensure_checkpoint(), "cpu", False)
@@ -153,7 +155,9 @@ class RoformerEngine:
         import torch
         import torch.nn.functional as F
 
-        device, model = self.device, self.model
+        device = self.device
+        if self.batch_size is None:
+            self.batch_size = auto_batch_size(device)
         x = torch.from_numpy(mix).to(device)
         step = CHUNK_SIZE // NUM_OVERLAP
         border = CHUNK_SIZE - step
@@ -170,26 +174,30 @@ class RoformerEngine:
         counter = torch.zeros(x.shape, device=device)
 
         total = x.shape[-1]
+        starts = list(range(0, total, step))
+        done = 0
         with torch.inference_mode():
-            i = 0
-            while i < total:
-                part = x[:, i : i + CHUNK_SIZE]
-                seg = part.shape[-1]
-                mode = "reflect" if seg > CHUNK_SIZE // 2 else "constant"
-                part = F.pad(part[None], (0, CHUNK_SIZE - seg), mode=mode)
-                if self.use_half:
-                    part = part.half()
-                est = model(part)[0, :, :seg].float()
-                win = window[:seg].clone()
-                last = i + step >= total
-                if i == 0:
-                    win[:fade] = 1
-                if last:
-                    win[-fade:] = 1
-                result[:, i : i + seg] += est * win
-                counter[:, i : i + seg] += win
-                i += step
-                progress(min(i / total, 0.999))
+            while done < len(starts):
+                batch = starts[done : done + self.batch_size]
+                try:
+                    est = self._infer([self._chunk(x, i) for i in batch])
+                except Exception as e:  # noqa: BLE001
+                    if self.batch_size == 1 or not _out_of_memory(e):
+                        raise
+                    release_memory(device)
+                    self.batch_size //= 2  # kept for the rest of the run
+                    continue
+                for k, i in enumerate(batch):
+                    seg = min(CHUNK_SIZE, total - i)
+                    win = window[:seg].clone()
+                    if i == 0:
+                        win[:fade] = 1
+                    if i + step >= total:
+                        win[-fade:] = 1
+                    result[:, i : i + seg] += est[k, :, :seg] * win
+                    counter[:, i : i + seg] += win
+                done += len(batch)
+                progress(min(done * step / total, 0.999))
 
         vocals = result / counter.clamp(min=1e-8)
         if padded:
@@ -199,3 +207,58 @@ class RoformerEngine:
         release_memory(device)
         progress(1.0)
         return out
+
+    @staticmethod
+    def _chunk(x, i: int):
+        """CHUNK_SIZE samples from i, padded at the end (reflected when long enough)."""
+        import torch.nn.functional as F
+
+        part = x[:, i : i + CHUNK_SIZE]
+        seg = part.shape[-1]
+        mode = "reflect" if seg > CHUNK_SIZE // 2 else "constant"
+        return F.pad(part[None], (0, CHUNK_SIZE - seg), mode=mode)[0]
+
+    def _infer(self, parts: list):
+        """A batch of (2, CHUNK_SIZE) chunks -> their vocals, (batch, 2, CHUNK_SIZE) float32."""
+        import torch
+
+        batch = torch.stack(parts)
+        if self.use_half:
+            batch = batch.half()
+        return self.model(batch).float()
+
+
+# Memory one 8 s chunk needs going through the model, on top of the weights: 0.92 GB
+# measured on a CPU in float32. fp16 on a GPU needs less; the round figure leaves room.
+CHUNK_MEMORY = 1 << 30
+MAX_AUTO_BATCH = 4
+
+
+def auto_batch_size(device: str) -> int:
+    """How many chunks go through the model at once. On a CPU batching does not pay
+    (the cores are already busy with one chunk), so 1; on a GPU, as many as fit in
+    a third of the memory still free, up to MAX_AUTO_BATCH (Demucs and the song itself
+    need the rest). Running out of memory anyway halves it (see _run)."""
+    if device not in ("cuda", "mps"):
+        return 1
+    free = _free_memory(device)
+    if not free:
+        return 1
+    return int(max(1, min(MAX_AUTO_BATCH, free // 3 // CHUNK_MEMORY)))
+
+
+def _free_memory(device: str) -> int | None:
+    import torch
+
+    try:
+        if device == "cuda":
+            return int(torch.cuda.mem_get_info()[0])
+        # Apple GPUs share the RAM: what Metal recommends as a working set, minus what
+        # this process already holds there
+        return int(torch.mps.recommended_max_memory() - torch.mps.driver_allocated_memory())
+    except Exception:  # noqa: BLE001 - older torch, or a driver that does not say
+        return None
+
+
+def _out_of_memory(e: Exception) -> bool:
+    return "out of memory" in str(e).lower()

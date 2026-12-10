@@ -2,6 +2,7 @@
 
 stemcut song.mp3                        4 stems with htdemucs
 stemcut song.mp3 --roformer             best vocals (Mel-Band RoFormer) + htdemucs rest
+stemcut song.mp3 --best -m htdemucs_6s  6 stems with RoFormer vocals
 stemcut *.wav -p karaoke -f mp3         instrumentals as mp3
 stemcut song.wav -s vocals,rhythm=drums+bass --key --bpm --json
 stemcut analyze ~/Music --csv library.csv   key + BPM only, no stems
@@ -11,6 +12,7 @@ stemcut models | doctor | download [model ...]
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from pathlib import Path
@@ -18,7 +20,7 @@ from pathlib import Path
 from . import __version__
 
 EXIT_OK, EXIT_FAILED, EXIT_USAGE, EXIT_INTERRUPTED = 0, 1, 2, 130
-SUBCOMMANDS = ("analyze", "models", "doctor", "download")
+SUBCOMMANDS = ("analyze", "compare", "models", "doctor", "download")
 
 
 # --------------------------------------------------------------------------- parsers
@@ -43,6 +45,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  rhythm=drums+bass     sum of stems, written as rhythm.<ext>\n\n"
             "other commands:\n"
             "  stemcut analyze INPUT...     key and BPM only, no stems (see stemcut analyze -h)\n"
+            "  stemcut compare MIX DIR...   measure sets of stems of a song against each other\n"
             "  stemcut models               list models and whether they are downloaded\n"
             "  stemcut download [MODEL...]  fetch weights ahead of time (roformer, all, ...)\n"
             "  stemcut doctor               check PyTorch, GPU, ffmpeg and the model cache\n"
@@ -53,9 +56,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "-m",
         "--model",
-        default=DEFAULT_MODEL,
         choices=list(DEMUCS_MODELS),
-        help=f"demucs model (default: {DEFAULT_MODEL}; htdemucs_6s adds guitar + piano)",
+        help=f"demucs model (default: {DEFAULT_MODEL}, htdemucs_ft with --best; htdemucs_6s adds guitar + piano)",
     )
     p.add_argument(
         "-r",
@@ -63,7 +65,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="vocals with Mel-Band RoFormer: cleanest vocals/instrumental (+913 MB, one time)",
     )
-    p.add_argument("--best", action="store_true", help="shortcut for --model htdemucs_ft --roformer")
+    p.add_argument(
+        "--best",
+        action="store_true",
+        help="RoFormer vocals + htdemucs_ft for the rest; with -m htdemucs_6s: 6 stems with RoFormer vocals",
+    )
     sel = p.add_mutually_exclusive_group()
     sel.add_argument(
         "-s", "--stems", metavar="LIST", help="outputs to write, e.g. vocals,drums or instrumental"
@@ -76,6 +82,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="wav/flac sample format (default: 32-bit float wav, 24-bit flac)",
     )
     p.add_argument("--bitrate", type=int, default=320, metavar="KBPS", help="mp3 bitrate (default: 320)")
+    p.add_argument(
+        "--sr",
+        default="source",
+        metavar="HZ",
+        help="sample rate of the files written: source (default: the input's own, so 48 kHz stays "
+        "48 kHz) or a rate such as 44100 or 48000",
+    )
     p.add_argument(
         "--layout",
         choices=("folder", "flat"),
@@ -96,6 +109,14 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="LO-HI",
         help="only consider tempos in this range, e.g. 160-190 for drum & bass (implies --bpm)",
     )
+    p.add_argument(
+        "--consistency",
+        default="auto",
+        choices=("auto", "wiener", "other", "off"),
+        help="make the stems add up to the mix: wiener shares what the models left out among the "
+        "instrument stems by spectral energy, other puts it all in other, auto (default) is other "
+        "with htdemucs_6s and wiener otherwise, off keeps the raw model output. Vocals are never changed",
+    )
     p.add_argument("-d", "--device", default="auto", choices=DEVICES, help="compute device (default: auto)")
     p.add_argument(
         "--shifts",
@@ -106,6 +127,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--overlap", type=float, default=0.25, metavar="F", help="demucs chunk overlap (default: 0.25)"
+    )
+    p.add_argument(
+        "--batch-size",
+        type=int,
+        default=None,
+        metavar="N",
+        help="RoFormer chunks (8 s each) per pass on the GPU (default: as many as fit, up to 4; "
+        "1 on a CPU, where batching does not pay)",
     )
     p.add_argument(
         "--force", action="store_true", help="redo songs that were already split with the same settings"
@@ -194,6 +223,32 @@ def build_download_parser() -> argparse.ArgumentParser:
     return p
 
 
+def build_compare_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="stemcut compare",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=(
+            "Measure sets of stems of the same song (stemcut's, another tool's) against the mix and\n"
+            "against the first set: alignment, gain, how well they add up to the mix, how quiet\n"
+            "each group is where it should be silent (bleed), and how close the sets are."
+        ),
+        epilog=(
+            "example:\n"
+            "  stemcut song.wav --best -o out\n"
+            "  stemcut compare song.wav ~/Downloads/moises-song out/song -o compare.md"
+        ),
+    )
+    p.add_argument("mix", type=Path, metavar="MIX", help="the original song")
+    p.add_argument(
+        "folders", nargs="+", type=Path, metavar="DIR", help="folders of stems; the first is the reference"
+    )
+    p.add_argument(
+        "-o", "--out", type=Path, metavar="FILE", help="write the report here instead of printing it"
+    )
+    p.add_argument("--json", action="store_true", help="JSON instead of Markdown")
+    return p
+
+
 # --------------------------------------------------------------------------- inputs
 
 
@@ -268,8 +323,12 @@ def quiet_libraries(verbose: bool, json_mode: bool) -> None:
 def cmd_split(argv: list[str]) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    from .engines import DEFAULT_MODEL
+
     if args.best:
-        args.model, args.roformer = "htdemucs_ft", True
+        # an explicit -m wins: --best -m htdemucs_6s is 6 stems with RoFormer vocals
+        args.model, args.roformer = args.model or "htdemucs_ft", True
+    args.model = args.model or DEFAULT_MODEL
     if args.shifts < 0 or not 0.0 <= args.overlap < 1.0 or args.bitrate not in range(32, 321):
         parser.error("--shifts must be >= 0, --overlap in [0, 1), --bitrate between 32 and 320")
     bpm_range = None
@@ -305,6 +364,9 @@ def cmd_split(argv: list[str]) -> int:
             detect_key=args.key,
             detect_bpm=args.bpm or bpm_range is not None,
             bpm_range=bpm_range,
+            consistency=args.consistency,
+            sample_rate=args.sr,
+            batch_size=args.batch_size,
             force=args.force,
         )
         inputs = collect_inputs(args.inputs, opts.out_dir)
@@ -442,6 +504,30 @@ def cmd_download(argv: list[str]) -> int:
     return EXIT_OK
 
 
+def cmd_compare(argv: list[str]) -> int:
+    args = build_compare_parser().parse_args(argv)
+    from . import compare
+    from .errors import StemcutError
+
+    missing = [str(p) for p in (args.mix, *args.folders) if not p.exists()]
+    if missing:
+        print(f"stemcut compare: error: not found: {', '.join(missing)}", file=sys.stderr)
+        return EXIT_USAGE
+    try:
+        report = compare.compare(args.mix, args.folders)
+    except StemcutError as e:
+        print(f"stemcut compare: error: {e}", file=sys.stderr)
+        return EXIT_FAILED
+    text = json.dumps(report, indent=1) + "\n" if args.json else compare.markdown(report)
+    if args.out:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(text, encoding="utf-8")
+        print(f"stemcut compare: report -> {args.out}", file=sys.stderr)
+    else:
+        sys.stdout.write(text)
+    return EXIT_OK
+
+
 def cmd_doctor() -> int:
     quiet_libraries(False, False)
     import platform
@@ -516,6 +602,8 @@ def main(argv: list[str] | None = None) -> int:
         command, rest = argv[0], argv[1:]
         if command == "analyze":
             return cmd_analyze(rest)
+        if command == "compare":
+            return cmd_compare(rest)
         if command == "models":
             return cmd_models()
         if command == "doctor":

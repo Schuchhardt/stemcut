@@ -17,6 +17,7 @@ from pathlib import Path
 import numpy as np
 
 from . import __version__, audio
+from . import consistency as mixture
 from .analysis import DECODE_SECONDS, analyze
 from .device import device_label, resolve_device
 from .engines import DEFAULT_MODEL, DEMUCS_MODELS, ROFORMER
@@ -49,6 +50,9 @@ class Options:
     detect_key: bool = False
     detect_bpm: bool = False
     bpm_range: tuple[float, float] | None = None  # BPM search range, e.g. (160, 190) for drum & bass
+    consistency: str = mixture.DEFAULT  # how the stems are made to add up to the mix
+    sample_rate: str = "source"  # of the files written: "source" or a rate in Hz, e.g. "48000"
+    batch_size: int | None = None  # RoFormer chunks per forward pass; None: by free memory
     force: bool = False
     outputs: list[Output] = field(default_factory=list)
 
@@ -59,6 +63,19 @@ class Options:
             self.bit_depth = audio.default_bit_depth(self.fmt)
         if self.fmt == "flac" and self.bit_depth == "32f":
             raise StemcutError("flac has no float samples: use --bit-depth 16 or 24")
+        self.sample_rate = str(self.sample_rate)
+        if self.sample_rate != "source" and not (
+            self.sample_rate.isdigit() and audio.MIN_RATE <= int(self.sample_rate) <= audio.MAX_RATE
+        ):
+            raise StemcutError(
+                f"sample rate must be 'source' or {audio.MIN_RATE}-{audio.MAX_RATE} Hz, not {self.sample_rate!r}"
+            )
+        if self.batch_size is not None and self.batch_size < 1:
+            raise StemcutError(f"batch size must be 1 or more, not {self.batch_size}")
+        if self.consistency not in mixture.MODES:
+            raise StemcutError(
+                f"unknown consistency {self.consistency!r}; choose from {', '.join(mixture.MODES)}"
+            )
         if self.bpm_range is not None:
             try:
                 check_bpm_range(self.bpm_range)
@@ -67,11 +84,24 @@ class Options:
         if not self.outputs:
             self.outputs = build_outputs(DEMUCS_MODELS[self.model].stems, self.stems, self.preset)
 
+    def runs_demucs(self) -> bool:
+        """Demucs runs unless RoFormer alone gives every stem asked for (vocals, instrumental)."""
+        need = required_stems(self.outputs)
+        return bool(need - {"vocals"}) if self.roformer else bool(need)
+
+    def effective_consistency(self) -> str:
+        """Consistency needs every stem of the model, which only a demucs pass gives;
+        RoFormer alone (karaoke, acapella) has nothing to reconcile: its vocals are
+        locked and mix - vocals already sums exactly."""
+        return mixture.resolve(self.consistency, self.model) if self.runs_demucs() else "off"
+
     def audio_settings(self) -> dict:
         """What shapes the stems: a rerun with the same ones reuses them."""
         return {
             "model": self.model,
             "roformer": self.roformer,
+            "consistency": self.effective_consistency(),
+            "sample_rate": self.sample_rate,
             "shifts": self.shifts,
             "overlap": self.overlap,
             "outputs": [asdict(o) | {"parts": list(o.parts)} for o in self.outputs],
@@ -79,6 +109,15 @@ class Options:
             "bit_depth": self.bit_depth if self.fmt != "mp3" else None,
             "bitrate": self.bitrate if self.fmt == "mp3" else None,
         }
+
+    def output_rate(self, path: Path) -> int:
+        """Rate of the files written for this input: the source's (or the one asked
+        for), within what the format holds; 44.1 kHz when the source's is unknown."""
+        if self.sample_rate == "source":
+            sr = audio.probe_rate(path) or audio.SAMPLE_RATE
+        else:
+            sr = int(self.sample_rate)
+        return audio.mp3_rate(sr) if self.fmt == "mp3" else sr
 
     def analysis_settings(self) -> dict:
         return {
@@ -199,7 +238,7 @@ class Separator:
             if not roformer_engine.is_cached():
                 self.rep.info(f"downloading Mel-Band RoFormer vocals ({ROFORMER.size}, one time)")
             self.rep.info(f"loading Mel-Band RoFormer on {device_label(self.device)}")
-            engine = roformer_engine.RoformerEngine(self.device)
+            engine = roformer_engine.RoformerEngine(self.device, self.opts.batch_size)
             engine.load()
             self._roformer = engine
         return self._roformer
@@ -211,14 +250,20 @@ class Separator:
             self.rep.warn(note)
 
     def separate_raw(self, mix: np.ndarray) -> dict[str, np.ndarray]:
+        """The engines' stems: the ones the outputs need, or, when the stems are made to
+        add up to the mix, every stem of the model (the residual is shared among them,
+        so a stem comes out the same whichever outputs were asked for)."""
         raw: dict[str, np.ndarray] = {}
-        if self.opts.roformer and "vocals" in self.need:
+        need = set(self.need)
+        if self.opts.effective_consistency() != "off":
+            need = set(DEMUCS_MODELS[self.opts.model].stems)
+        if self.opts.roformer and "vocals" in need:
             engine = self._roformer_engine()
             self.rep.stage("vocals", "vocals · roformer")
             raw["vocals"] = engine.separate(mix, self.rep.progress)
             self.rep.stage_end()
             self._note_fallback(engine)
-        rest = self.need - raw.keys()
+        rest = need - raw.keys()
         if rest:
             engine = self._demucs_engine()
             label = "stems" if not raw else "instruments"
@@ -233,6 +278,34 @@ class Separator:
                 fixed[:, :n] = data[:, :n]
                 raw[name] = fixed
         return raw
+
+    def reconcile(self, mix: np.ndarray, raw: dict[str, np.ndarray]) -> tuple[dict, dict | None]:
+        """Make the stems add up to the mix; returns them and the manifest's record."""
+        if not self.opts.runs_demucs():
+            return raw, None  # RoFormer alone: nothing to reconcile
+        mode = self.opts.effective_consistency()
+        before = None
+        if mode != "off":
+            raw, before = mixture.apply(mix, raw, mode, mixture.LOCKED)
+        elif set(raw) >= set(DEMUCS_MODELS[self.opts.model].stems):
+            before = mixture.residual_db(mix, sum(raw.values()))  # measured, left as it is
+        # how far the models' stems were from adding up to the mix, before (dB vs the mix)
+        residual = round(before, 2) if before is not None and math.isfinite(before) else None
+        return raw, {"mode": mode, "residual_db": residual}
+
+    def to_rate(
+        self, path: Path, sr: int, raw: dict[str, np.ndarray], reconciled: dict | None
+    ) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+        """The mix decoded at `sr` (the original samples, at the source's own rate) and the
+        stems resampled to it. `mix - stem` outputs are taken from that mix, so they null
+        against the original file; with consistency on, the stems are reconciled with it
+        again: what lies above the models' 22 kHz band goes to `other`."""
+        out_mix = audio.decode(path, sr=sr)
+        n = out_mix.shape[-1]
+        raw = {name: audio.fit(audio.resample(a, audio.SAMPLE_RATE, sr), n) for name, a in raw.items()}
+        if reconciled and reconciled["mode"] != "off":
+            raw, _ = mixture.apply(out_mix, raw, reconciled["mode"], mixture.LOCKED)
+        return out_mix, raw
 
     # ------------------------------------------------------------------ files
 
@@ -250,9 +323,13 @@ class Separator:
 
         started = time.monotonic()
         mix = audio.decode(path)
-        raw = self.separate_raw(mix)
+        raw, reconciled = self.reconcile(mix, self.separate_raw(mix))
+        sr = opts.output_rate(path)
+        out_mix = mix
+        if sr != audio.SAMPLE_RATE:
+            out_mix, raw = self.to_rate(path, sr, raw, reconciled)
 
-        rendered = {o.name: render(o, mix, raw) for o in opts.outputs}
+        rendered = {o.name: render(o, out_mix, raw) for o in opts.outputs}
         gain_db = 0.0
         if not audio.is_lossless_float(opts.fmt, opts.bit_depth):
             top = max(audio.peak(a) for a in rendered.values())
@@ -271,9 +348,7 @@ class Separator:
         # old and new files must not make a later run skip the song as finished
         manifest.unlink(missing_ok=True)
         for o in opts.outputs:
-            audio.write(
-                files[o.name], rendered[o.name], audio.SAMPLE_RATE, opts.fmt, opts.bit_depth, opts.bitrate
-            )
+            audio.write(files[o.name], rendered[o.name], sr, opts.fmt, opts.bit_depth, opts.bitrate)
             self.rep.stem(o.name, files[o.name])
 
         found = analyze(mix, plan.todo, opts.bpm_range)
@@ -286,10 +361,11 @@ class Separator:
                 "input": str(path),
                 "created": _now(),
                 "duration": duration,
-                "sample_rate": audio.SAMPLE_RATE,
+                "sample_rate": sr,
                 "device": self.device,
                 "seconds": seconds,
                 "gain_db": round(gain_db, 2),
+                "consistency": reconciled,
                 "key": found.get("key"),
                 "tempo": found.get("tempo"),
                 "files": {name: p.name for name, p in files.items()},

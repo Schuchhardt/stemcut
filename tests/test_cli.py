@@ -31,6 +31,8 @@ def test_usage_errors_exit_2(tmp_path, song, capsys):
     assert cli.main([str(song), "-o", str(tmp_path), "-s", "voice"]) == cli.EXIT_USAGE
     assert "unknown stem 'voice'" in capsys.readouterr().err
     assert cli.main([str(tmp_path / "nope.wav")]) == cli.EXIT_USAGE
+    assert cli.main([str(song), "-o", str(tmp_path), "--sr", "44.1k"]) == cli.EXIT_USAGE
+    assert "sample rate" in capsys.readouterr().err
     with pytest.raises(SystemExit) as e:
         cli.main([str(song), "--overlap", "1.5"])
     assert e.value.code == 2
@@ -81,6 +83,15 @@ def test_best_shortcut(tmp_path, song, fake_engines, capsys):
     assert cli.main([str(song), "-o", str(tmp_path), "--best", "--json"]) == cli.EXIT_OK
     start = json.loads(capsys.readouterr().out.splitlines()[0])
     assert start["model"] == "htdemucs_ft" and start["roformer"] is True
+
+
+def test_best_keeps_an_explicit_model(tmp_path, song, fake_engines, capsys):
+    args = [str(song), "-o", str(tmp_path), "--best", "-m", "htdemucs_6s", "--json"]
+    assert cli.main(args) == cli.EXIT_OK
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert lines[0]["model"] == "htdemucs_6s" and lines[0]["roformer"] is True
+    assert lines[0]["outputs"] == ["drums", "bass", "other", "vocals", "guitar", "piano"]
+    assert fake_engines["roformer"].calls == 1 and fake_engines["demucs"].calls == 1
 
 
 def test_failed_file_exit_code(tmp_path, song, fake_engines, capsys):

@@ -15,6 +15,16 @@
 On GTZAN (837 clips with a key annotation) this names the exact key 56% of the time,
 MIREX score 0.64 (scripts/key_benchmark.py). Modulating or atonal music still gets
 *a* key, so treat it as a hint.
+
+A relative major and minor (E minor, G major) share their notes, and only the
+weight of each note tells them apart. Each result carries its relative key, the
+correlation with it and the margin between the two: under CLOSE_MARGIN (11% of
+GTZAN) the reading is right 38% of the time and the relative 23%, against 59% and
+3% above it (GiantSteps: 10% of the tracks, 35% and 15%, against 55% and 6%).
+The bass's tonic (the lowest notes of the mix) did not help: settling close calls
+by it lost 1.2 points on GiantSteps, and a bonus for it (+1.2 on half of GTZAN and
++1.0 on GiantSteps, -0.7 on the other half of GTZAN) left the relative mix-ups
+where they were.
 """
 
 from __future__ import annotations
@@ -24,7 +34,7 @@ from functools import lru_cache
 
 import numpy as np
 
-VERSION = 2  # recorded in stemcut.json: a key from an older detector is read again
+VERSION = 3  # recorded in stemcut.json: a key from an older detector is read again
 MAX_SECONDS = 240
 WINDOW_S = 0.37  # FFT window: 16384 samples at 44.1 kHz, semitones apart down to ~A1
 MIDI_LO, MIDI_HI = 28, 103  # E1 .. G7
@@ -35,6 +45,7 @@ WHITEN_POWER = 0.5
 HARMONICS = 20
 HARMONIC_DECAY = 0.9
 NNLS_ITERATIONS = 60
+CLOSE_MARGIN = 0.1  # a correlation this close to the relative key's: either may be right
 
 
 def _z(p: np.ndarray) -> np.ndarray:
@@ -61,6 +72,23 @@ class Key:
     tonic: int  # pitch class, C = 0
     mode: str  # "major" | "minor"
     score: float  # correlation with the winning profile (-1..1)
+    relative_score: float | None = None  # correlation with the relative key's profile
+
+    @property
+    def relative(self) -> Key:
+        """The relative minor of a major key (C -> A minor), or major of a minor one."""
+        if self.mode == "major":
+            return Key((self.tonic + 9) % 12, "minor", self.relative_score or 0.0)
+        return Key((self.tonic + 3) % 12, "major", self.relative_score or 0.0)
+
+    @property
+    def margin(self) -> float | None:
+        return None if self.relative_score is None else self.score - self.relative_score
+
+    @property
+    def close(self) -> bool:
+        """The relative key scored almost as high: a coin flip between the two."""
+        return self.margin is not None and self.margin < CLOSE_MARGIN
 
     @property
     def name(self) -> str:
@@ -85,6 +113,20 @@ class Key:
             "tonic": self.tonic,
             "mode": self.mode,
             "score": round(self.score, 3),
+            **(
+                {}
+                if self.margin is None
+                else {
+                    "relative": {
+                        "name": self.relative.name,
+                        "short": self.relative.short,
+                        "camelot": self.relative.camelot,
+                        "score": round(self.relative.score, 3),
+                    },
+                    "margin": round(self.margin, 3),
+                    "close": self.close,
+                }
+            ),
         }
 
 
@@ -212,11 +254,11 @@ def detect_key(audio: np.ndarray, sr: int) -> Key | None:
     vec = chroma(mono, sr)
     if float(vec.sum()) <= 1e-9:
         return None
-    best: Key | None = None
+    scores: dict[tuple[str, int], float] = {}
     for mode, profile in (("major", MAJOR), ("minor", MINOR)):
         for tonic in range(12):
             r = np.corrcoef(vec, np.roll(profile, tonic))[0, 1]
-            r = 0.0 if np.isnan(r) else float(r)
-            if best is None or r > best.score:
-                best = Key(tonic, mode, r)
-    return best
+            scores[mode, tonic] = 0.0 if np.isnan(r) else float(r)
+    (mode, tonic), score = max(scores.items(), key=lambda item: item[1])  # first wins a tie
+    relative = Key(tonic, mode, score).relative
+    return Key(tonic, mode, score, scores[relative.mode, relative.tonic])

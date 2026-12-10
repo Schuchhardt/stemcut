@@ -29,7 +29,17 @@ from .tempo import detect_tempo
 # the detectors read at most this much; a one-hour DJ mix is not decoded whole
 DECODE_SECONDS = max(KEY_SECONDS, TEMPO_SECONDS)
 LOW_TEMPO_CONFIDENCE = 0.2  # below it, GTZAN readings had the right pulse only 2/3 of the time
-CSV_FIELDS = ("file", "key", "camelot", "key_score", "bpm", "bpm_confidence", "error")  # + "tags"
+CSV_FIELDS = (
+    "file",
+    "key",
+    "camelot",
+    "key_score",
+    "key_relative",
+    "key_margin",
+    "bpm",
+    "bpm_confidence",
+    "error",
+)  # + "tags"
 THREAD_VARS = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS")
 
 
@@ -146,7 +156,11 @@ class Output:
         cells = []
         if "key" in self.todo:
             key = r.get("key")
-            cells.append(f"{key['camelot']:>3s}  {key['short']:<4s}" if key else "  -  -   ")
+            if key:
+                unsure = "?" if key.get("close") else " "
+                cells.append(f"{key['camelot']:>3s}{unsure} {key['short']:<4s}")
+            else:
+                cells.append("  -  -   ")
         if "bpm" in self.todo:
             tempo = r.get("tempo")
             if tempo:
@@ -178,6 +192,16 @@ class Output:
                 )
             ):
                 print("? = weak pulse: check that BPM by ear", file=sys.stderr)
+            if (
+                "key" in self.todo
+                and not self.quiet
+                and any((r.get("key") or {}).get("close") for r in self.rows.values())
+            ):
+                print(
+                    "? after a key = its relative (same Camelot number, other letter) scored almost as "
+                    "high: check by ear",
+                    file=sys.stderr,
+                )
             if self.tagging:
                 print(self.tag_summary(), file=sys.stderr)
 
@@ -231,6 +255,8 @@ class Output:
                     "key": key.get("short", ""),
                     "camelot": key.get("camelot", ""),
                     "key_score": key.get("score", ""),
+                    "key_relative": (key.get("relative") or {}).get("short", ""),
+                    "key_margin": key.get("margin", ""),
                     "bpm": tempo.get("bpm", ""),
                     "bpm_confidence": tempo.get("confidence", ""),
                     "error": r.get("error", ""),

@@ -1,4 +1,4 @@
-"""Decoding any input to 44.1 kHz stereo float32, and writing stems.
+"""Decoding any input to stereo float32 (44.1 kHz for the models), and writing stems.
 
 Decoding prefers ffmpeg (reads mp3, wav, flac, m4a/aac, ogg/opus, aiff and the
 audio track of video files). Without ffmpeg on PATH it falls back to
@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import functools
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -41,6 +42,8 @@ AUDIO_EXTENSIONS = {
 }
 
 FORMATS = ("wav", "flac", "mp3")
+MP3_RATES = (8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000)
+MIN_RATE, MAX_RATE = 8000, 384000
 WAV_SUBTYPES = {"16": "PCM_16", "24": "PCM_24", "32f": "FLOAT"}
 FLAC_SUBTYPES = {"16": "PCM_16", "24": "PCM_24"}
 
@@ -132,11 +135,52 @@ def _decode_soundfile(path: Path, sr: int, max_seconds: float | None = None) -> 
     return np.ascontiguousarray(data, dtype=np.float32)
 
 
+def probe_rate(path: Path) -> int | None:
+    """The sample rate of the file's first audio stream, or None when it cannot tell."""
+    try:
+        import soundfile as sf
+
+        return int(sf.info(str(path)).samplerate)
+    except Exception:  # noqa: BLE001 - not a libsndfile format (m4a, video, ...)
+        pass
+    ff = ffmpeg_path()
+    if not ff:
+        return None
+    try:
+        proc = subprocess.run([ff, "-hide_banner", "-nostdin", "-i", str(path)], capture_output=True)
+    except OSError:
+        return None
+    # "Stream #0:1(und): Audio: aac (LC) (mp4a / 0x6134706D), 48000 Hz, stereo, fltp"
+    found = re.search(rb"Stream #\S+.*?: Audio: .*?(\d+) Hz", proc.stderr)
+    return int(found.group(1)) if found else None
+
+
+def mp3_rate(sr: int) -> int:
+    """The closest rate an mp3 can hold: 96 kHz -> 48 kHz, 88.2 kHz -> 44.1 kHz."""
+    if sr in MP3_RATES:
+        return sr
+    family = [r for r in MP3_RATES if (r % 11025 == 0) == (sr % 11025 == 0)]
+    return min(family, key=lambda r: abs(r - sr))
+
+
 def resample(data: np.ndarray, from_sr: int, to_sr: int) -> np.ndarray:
+    """(channels, n) float -> the same at `to_sr` (windowed sinc, `julius`)."""
+    if from_sr == to_sr:
+        return data
     import julius
     import torch
 
     return julius.resample_frac(torch.from_numpy(np.ascontiguousarray(data)), from_sr, to_sr).numpy()
+
+
+def fit(data: np.ndarray, n: int) -> np.ndarray:
+    """Trim or zero-pad (channels, m) to (channels, n)."""
+    if data.shape[-1] == n:
+        return data
+    out = np.zeros((data.shape[0], n), dtype=data.dtype)
+    m = min(n, data.shape[-1])
+    out[:, :m] = data[:, :m]
+    return out
 
 
 # --------------------------------------------------------------------------- write

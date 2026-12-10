@@ -1,9 +1,11 @@
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
 import soundfile as sf
 
+from stemcut import audio
 from stemcut.errors import StemcutError
 from stemcut.key import VERSION as KEY_VERSION
 from stemcut.pipeline import Options, Separator, song_names
@@ -86,12 +88,91 @@ def test_karaoke_with_roformer_skips_demucs(tmp_path, song, mix, fake_engines):
     np.testing.assert_allclose(read(tmp_path / "My Song" / "instrumental.wav"), mix * 0.55, atol=1e-6)
 
 
-def test_roformer_vocals_plus_demucs_rest(tmp_path, song, mix, fake_engines):
-    opts = Options(out_dir=tmp_path, roformer=True)
+def test_roformer_vocals_plus_demucs_rest_raw(tmp_path, song, mix, fake_engines):
+    opts = Options(out_dir=tmp_path, roformer=True, consistency="off")
     run(opts, song)
     assert fake_engines["roformer"].calls == 1 and fake_engines["demucs"].calls == 1
     np.testing.assert_allclose(read(tmp_path / "My Song" / "vocals.wav"), mix * 0.45, atol=1e-6)
     np.testing.assert_allclose(read(tmp_path / "My Song" / "drums.wav"), mix * 0.1, atol=1e-6)
+    manifest = manifest_of(tmp_path)
+    # 0.45 + 0.1 + 0.2 + 0.3: the stems overshoot the mix by 5%, -26 dB
+    assert manifest["consistency"] == {"mode": "off", "residual_db": pytest.approx(-26.02, abs=0.01)}
+
+
+def stems_of(tmp_path, names=("vocals", "drums", "bass", "other")):
+    return {n: read(tmp_path / "My Song" / f"{n}.wav") for n in names}
+
+
+def test_roformer_stems_add_up_to_the_mix(tmp_path, song, mix, fake_engines):
+    run(Options(out_dir=tmp_path, roformer=True), song)
+    stems = stems_of(tmp_path)
+    np.testing.assert_allclose(sum(stems.values()), mix, atol=1e-6)
+    # the RoFormer vocals are locked; the 5% too much comes out of the others in
+    # proportion to their energy (0.1^2 : 0.2^2 : 0.3^2)
+    np.testing.assert_allclose(stems["vocals"], mix * 0.45, atol=1e-6)
+    for name, frac in (("drums", 0.1), ("bass", 0.2), ("other", 0.3)):
+        np.testing.assert_allclose(stems[name], mix * (frac - 0.05 * frac**2 / 0.14), atol=1e-5)
+    manifest = manifest_of(tmp_path)
+    assert manifest["consistency"]["mode"] == "wiener"
+    assert manifest["consistency"]["residual_db"] == pytest.approx(-26.02, abs=0.01)
+    assert manifest["settings"]["consistency"] == "wiener"
+
+
+def test_consistency_other_puts_the_residual_in_other(tmp_path, song, mix, fake_engines):
+    run(Options(out_dir=tmp_path, roformer=True, consistency="other"), song)
+    stems = stems_of(tmp_path)
+    np.testing.assert_allclose(sum(stems.values()), mix, atol=1e-6)
+    np.testing.assert_allclose(stems["drums"], mix * 0.1, atol=1e-6)
+    np.testing.assert_allclose(stems["other"], mix * 0.25, atol=1e-6)
+
+
+def test_a_stem_does_not_depend_on_the_outputs_asked(tmp_path, song, mix, fake_engines):
+    run(Options(out_dir=tmp_path / "a", roformer=True), song)
+    run(Options(out_dir=tmp_path / "b", roformer=True, stems="drums"), song)
+    np.testing.assert_allclose(
+        read(tmp_path / "b" / "My Song" / "drums.wav"), read(tmp_path / "a" / "My Song" / "drums.wav")
+    )
+    assert fake_engines["roformer"].calls == 2  # the partition needs the RoFormer vocals
+
+
+def test_roformer_alone_has_nothing_to_reconcile(tmp_path, song, fake_engines):
+    run(Options(out_dir=tmp_path, roformer=True, preset="two-stems"), song)
+    manifest = manifest_of(tmp_path)
+    assert manifest["consistency"] is None and manifest["settings"]["consistency"] == "off"
+    _, again, _ = run(Options(out_dir=tmp_path, roformer=True, preset="two-stems", consistency="other"), song)
+    assert again is None  # the setting changes nothing here, so nothing is redone
+
+
+def test_demucs_alone_keeps_its_vocals(tmp_path, song, mix, fake_engines):
+    fake_engines["demucs"].fractions = dict(fake_engines["demucs"].fractions, vocals=0.3)  # 10% missing
+    run(Options(out_dir=tmp_path), song)
+    stems = stems_of(tmp_path)
+    np.testing.assert_allclose(sum(stems.values()), mix, atol=1e-6)
+    np.testing.assert_allclose(stems["vocals"], mix * 0.3, atol=1e-6)  # untouched
+    for name, frac in (("drums", 0.1), ("bass", 0.2), ("other", 0.3)):
+        np.testing.assert_allclose(stems[name], mix * (frac + 0.1 * frac**2 / 0.14), atol=1e-5)
+    assert manifest_of(tmp_path)["settings"]["consistency"] == "wiener"
+    _, again, _ = run(Options(out_dir=tmp_path, consistency="wiener"), song)
+    assert again is None  # auto is wiener here: the same stems, nothing to redo
+
+
+def test_auto_puts_the_residual_in_other_with_6_stems(tmp_path, song, mix, fake_engines):
+    six = dict(fake_engines["demucs"].fractions, vocals=0.25, guitar=0.05, piano=0.05)  # 5% missing
+    fake_engines["demucs"].fractions = six
+    run(Options(out_dir=tmp_path, model="htdemucs_6s"), song)
+    stems = stems_of(tmp_path, tuple(six))
+    np.testing.assert_allclose(sum(stems.values()), mix, atol=1e-6)
+    np.testing.assert_allclose(stems["other"], mix * 0.35, atol=1e-6)
+    for name in ("vocals", "drums", "bass", "guitar", "piano"):
+        np.testing.assert_allclose(stems[name], mix * six[name], atol=1e-6)
+    manifest = manifest_of(tmp_path)
+    assert manifest["consistency"]["mode"] == "other" and manifest["settings"]["consistency"] == "other"
+
+
+def test_changing_consistency_splits_again(tmp_path, song, fake_engines):
+    run(Options(out_dir=tmp_path), song)
+    _, again, _ = run(Options(out_dir=tmp_path, consistency="off"), song)
+    assert again["split"] is True and fake_engines["demucs"].calls == 2
 
 
 def test_custom_sum_and_flat_layout(tmp_path, song, mix, fake_engines):
@@ -130,7 +211,7 @@ def test_interrupted_redo_is_not_mistaken_for_done(tmp_path, song, fake_engines,
 
 def test_clipping_protection_for_integer_formats(tmp_path, song, mix, fake_engines):
     fake_engines["demucs"].fractions = dict(fake_engines["demucs"].fractions, vocals=4.0)
-    opts = Options(out_dir=tmp_path, fmt="wav", bit_depth="24")
+    opts = Options(out_dir=tmp_path, fmt="wav", bit_depth="24", consistency="off")
     _, result, rec = run(opts, song)
     manifest = json.loads((tmp_path / "My Song" / "stemcut.json").read_text())
     assert manifest["gain_db"] < 0
@@ -144,7 +225,7 @@ def test_clipping_protection_for_integer_formats(tmp_path, song, mix, fake_engin
 
 def test_float_wav_is_never_attenuated(tmp_path, song, fake_engines):
     fake_engines["demucs"].fractions = dict(fake_engines["demucs"].fractions, vocals=4.0)
-    _, result, rec = run(Options(out_dir=tmp_path), song)
+    _, result, rec = run(Options(out_dir=tmp_path, consistency="off"), song)
     assert np.max(np.abs(read(result["files"]["vocals"]))) > 1.0
     assert "warn" not in rec.names()
 
@@ -306,6 +387,50 @@ def test_summary_counts_analysis_only_songs(tmp_path, song, fake_engines, monkey
     assert name == "summary" and args[:3] == (1, 0, 0) and args[4] == 1
 
 
+def song_at(tmp_path, sr, seconds=3.0):
+    path = tmp_path / "in" / "My Song.wav"
+    path.parent.mkdir(exist_ok=True)
+    sf.write(path, make_mix(seconds, sr=sr).T, sr, subtype="FLOAT")
+    return path
+
+
+@pytest.mark.parametrize("roformer", [False, True])
+def test_stems_keep_the_source_rate_and_add_up_to_it(tmp_path, fake_engines, roformer):
+    path = song_at(tmp_path, 48000)
+    original = sf.read(path, dtype="float32")[0].T
+    opts = Options(out_dir=tmp_path / "out", roformer=roformer, stems="vocals,drums,bass,other,instrumental")
+    _, result, _ = run(opts, path)
+    stems = {name: sf.read(f, dtype="float32") for name, f in result["files"].items()}
+    assert {sr for _, sr in stems.values()} == {48000}
+    data = {name: d.T for name, (d, _) in stems.items()}
+    assert data["vocals"].shape == original.shape
+    # the four stems rebuild the original 48 kHz file, and the instrumental nulls against it
+    np.testing.assert_allclose(
+        sum(data[s] for s in ("vocals", "drums", "bass", "other")), original, atol=1e-5
+    )
+    np.testing.assert_allclose(data["vocals"] + data["instrumental"], original, atol=1e-6)
+    manifest = json.loads((tmp_path / "out" / "My Song" / "stemcut.json").read_text())
+    assert manifest["sample_rate"] == 48000 and manifest["settings"]["sample_rate"] == "source"
+    assert manifest["duration"] == pytest.approx(3.0, abs=1e-3)
+
+
+def test_sample_rate_asked_for(tmp_path, song, fake_engines):
+    _, result, _ = run(Options(out_dir=tmp_path, sample_rate="48000"), song)
+    info = sf.info(result["files"]["vocals"])
+    assert info.samplerate == 48000 and info.frames == 144000  # 3 s
+    _, again, _ = run(Options(out_dir=tmp_path, sample_rate=48000), song)
+    assert again is None  # the same setting, however it was spelled
+    _, changed, _ = run(Options(out_dir=tmp_path), song)
+    assert changed["split"] is True and sf.info(changed["files"]["vocals"]).samplerate == SR
+
+
+def test_mp3_at_a_rate_it_cannot_hold(tmp_path, fake_engines):
+    path = song_at(tmp_path, 96000, seconds=1.0)
+    _, result, _ = run(Options(out_dir=tmp_path / "out", fmt="mp3", preset="acapella"), path)
+    assert json.loads((tmp_path / "out" / "My Song" / "stemcut.json").read_text())["sample_rate"] == 48000
+    assert all(audio.probe_rate(Path(f)) == 48000 for f in result["files"].values())
+
+
 def test_options_validation():
     with pytest.raises(StemcutError):
         Options(model="nope")
@@ -313,6 +438,15 @@ def test_options_validation():
         Options(fmt="flac", bit_depth="32f")
     with pytest.raises(StemcutError, match="BPM range"):
         Options(bpm_range=(190.0, 160.0))
+    with pytest.raises(StemcutError, match="consistency"):
+        Options(consistency="maybe")
+    for bad in ("44.1k", "100", "0"):
+        with pytest.raises(StemcutError, match="sample rate"):
+            Options(sample_rate=bad)
+    with pytest.raises(StemcutError, match="batch size"):
+        Options(batch_size=0)
+    # how many chunks go through the GPU at once does not change the stems
+    assert Options(batch_size=4).audio_settings() == Options().audio_settings()
     assert Options(fmt="flac").bit_depth == "24"
     assert Options(fmt="wav").bit_depth == "32f"
 
